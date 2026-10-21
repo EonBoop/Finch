@@ -28,7 +28,7 @@ import pyte
 ap = argparse.ArgumentParser()
 ap.add_argument("--home", required=True, help="scratch FINCH_HOME")
 ap.add_argument("--cwd", default=os.getcwd(), help="working directory for finch -C")
-ap.add_argument("-m", "--model", default="gemma4:12b")
+ap.add_argument("-m", "--model", default="qwen3.6:35b-a3b-q4_K_M")
 ap.add_argument("--size", default="110x45", help="COLSxROWS")
 ap.add_argument("--prompt", default="❯", help="prompt glyph WAIT looks for (theme-dependent)")
 ap.add_argument("steps", nargs="*")
