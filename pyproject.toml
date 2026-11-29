@@ -19,4 +19,4 @@ finch = "finch.cli:main"
 packages = ["finch"]
 
 [tool.setuptools.package-data]
-finch = ["skills/*.md", "builtin_souls/*.md"]
+finch = ["skills/*.md", "builtin_souls/*.md", "builtin_profiles/*.json"]

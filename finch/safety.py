@@ -12,6 +12,8 @@ the workdir; rings 1/2 and the rollback ring are the backstop.
 """
 import os
 import re
+import shlex
+import tempfile
 
 DANGER_CMD = (
     "sudo rm",
@@ -60,6 +62,13 @@ BASH_ESCAPE = (
 )
 # absolute, ~ or drive-letter paths in a shell command (not the tail of a relative path like a/b or ../b)
 ABS_PATH_RE = re.compile(r"""(?<![\w.~/\\])(~[^\s'"`;&|<>()]*|/[^\s'"`;&|<>()]+|[a-zA-Z]:[\\/][^\s'"`;&|<>()]*)""")
+# commands that change or remove the paths they are given; for "last" only the destination counts
+MODIFY_VERBS = {"rm": "all", "rmdir": "all", "unlink": "all", "shred": "all", "touch": "all", "truncate": "all",
+                "chmod": "all", "chown": "all", "chgrp": "all", "mkdir": "all", "mv": "all", "ln": "last",
+                "cp": "last", "rsync": "last", "install": "last", "tee": "all", "sed": "sed",
+                "del": "all", "erase": "all", "rd": "all", "remove-item": "all", "move": "all", "copy": "last"}
+DELETE_VERBS = ("rm", "unlink", "shred", "del", "erase", "remove-item")
+NULL_TARGETS = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "nul")
 FILE_TOOLS = ("create_file", "read_file", "edit_file", "append_file", "delete_file",
               "list_dir", "search_files")
 WRITE_TOOLS = ("create_file", "edit_file", "append_file", "delete_file")
@@ -102,6 +111,66 @@ def delete_targets(cmd):
             continue
         out.append(t)
     return out
+
+
+def _words(seg):
+    try:                        # posix mode would eat the backslashes of Windows paths
+        return [w.strip("'\"") for w in shlex.split(seg, posix="\\" not in seg)]
+    except ValueError:
+        return seg.split()
+
+
+def modify_targets(cmd, verbs=None):
+    """Path arguments of commands that change or remove files (rm, mv, cp dest, touch, sed -i,
+    tee, ...) plus `>`/`>>` redirect targets; `verbs` limits it to those commands (no redirects).
+    Heuristic, like the rest of the shell parsing."""
+    out = []
+    for m in re.finditer(r"(?<![<>&\d])\d?>>?\s*([^\s;&|<>]+)", cmd if verbs is None else ""):
+        t = m.group(1).strip("'\"")
+        if t and not t.startswith("&"):
+            out.append(t)
+    for seg in re.split(r"&&|\|\||\$\(|[;|&\n()`]", re.sub(r"\d?>>?\s*[^\s;&|<>]+", " ", cmd)):
+        w = _words(seg.strip())
+        while w and (w[0] in ("sudo", "command", "builtin", "nohup", "time") or re.fullmatch(r"\w+=\S*", w[0])):
+            w = w[1:]
+        if not w:
+            continue
+        verb = os.path.basename(w[0]).lower()
+        mode = MODIFY_VERBS.get(verb)
+        if not mode or (verbs is not None and verb not in verbs):
+            continue
+        args = [a for a in w[1:] if not a.startswith("-") and not (a.startswith("/") and len(a) == 2 and verb in ("rd", "del"))]
+        if mode == "sed":
+            if not any(a == "-i" or a.startswith(("-i", "--in-place")) for a in w[1:]):
+                continue
+            if not any(a in ("-e", "-f") or a.startswith("--expression") for a in w[1:]):
+                args = args[1:]     # the first plain argument is the script
+        elif mode == "last":
+            args = args[-1:]
+        out.extend(args)
+    return out
+
+
+def outside_modify_targets(cmd, workdir, allow_dirs=()):
+    """modify_targets that resolve outside the workdir. Bare names and relative paths without `..`
+    stay inside, so only ~, absolute and ../ paths are resolved. Creating a new file in the temp dir
+    is fine; deleting, moving or overwriting what is there is not (other programs' files live there too)."""
+    tmp = os.path.realpath(tempfile.gettempdir())
+    removes = set(modify_targets(cmd, (*DELETE_VERBS, "rmdir", "rd", "mv", "move")))
+    bad = []
+    for raw in modify_targets(cmd):
+        t = os.path.expandvars(raw.replace("${HOME}", "~").replace("$HOME", "~"))
+        if t.lower() in NULL_TARGETS or "$" in t or "`" in t:     # an unset or loop variable: can't tell
+            continue
+        if not (t.startswith(("~", "/", "\\")) or re.match(r"[a-zA-Z]:[\\/]", t)
+                or ".." in re.split(r"[\\/]", t)):
+            continue
+        real, inside = safe_path(workdir, t, allow_dirs)
+        if not inside and not removes.intersection((t, raw)) and not any(c in t for c in "*?[") and not os.path.exists(real):
+            _, inside = safe_path(workdir, t, [tmp])      # a new scratch file in the temp dir
+        if not inside:
+            bad.append(t)
+    return bad
 
 
 def fold_inside_paths(cmd, workdir, allow_dirs=()):
@@ -181,8 +250,11 @@ class Gate:
     def check(self, name, args, workdir):
         """Returns a refusal message, or None to allow."""
         try:
-            if name in ("run_bash", "run_python"):
+            if name in ("run_bash", "run_python", "debug"):
                 cmd = str(args.get("command") or args.get("code") or "")
+                if name == "debug":     # runs the program and the commands (gdb `shell`, pdb `!`)
+                    vals = [args.get(k) or "" for k in ("target", "args", "commands", "breakpoints")]
+                    cmd = " ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v) for v in vals)
                 low = " ".join(cmd.lower().split())
                 if (any(d in low for d in DANGER_CMD) or DANGER_WORDS.search(low) or DANGER_RM.search(low)
                         or _PIPE_EXEC_RE.search(low)):
@@ -197,6 +269,10 @@ class Gate:
                         if re.search(pat, folded):
                             ok, msg = self.ask(name, cmd[:120], "run a command that reaches outside the workdir")
                             return None if ok else msg
+                    outside = outside_modify_targets(cmd, workdir, self.allow_dirs)
+                    if outside:
+                        ok, msg = self.ask(name, cmd[:120], f"change or delete '{outside[0][:80]}' outside the workdir")
+                        return None if ok else msg + f" Working directory: {os.path.abspath(workdir)}."
                 return None
             if name in FILE_TOOLS:
                 path = str(args.get("path") or "")

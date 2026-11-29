@@ -32,7 +32,7 @@ COMMANDS = {
     "/think": "thinking: /think on | off | auto",
     "/ctx": "context window: /ctx 65536",
     "/mode": "force routing: /mode auto | task | chat",
-    "/timebox": "time budget for tasks: /timebox 40m | 1.5h | off",
+    "/timebox": "time budget for tasks (saved): /timebox 40m | 1.5h | off | grace 5",
     "/todo": "show the current plan",
     "/undo": "roll back the last file change made by the agent",
     "/compact": "summarise the conversation now",
@@ -118,8 +118,11 @@ class App:
         self.mcp = MCPManager(self.s)
         self.tb = T.ToolBox(self.s, self.gate, workdir, mcp=self.mcp)
         self.agent = Agent(self.s, self.backend, self.tb, self.gate, self.ui, self.mcp)
-        if args.timebox:
-            self.agent.timebox_min = H.parse_duration(args.timebox)
+        if args.timebox:            # this run only; the saved default is Settings.timebox
+            self.agent.timebox_min = (None if args.timebox.strip().lower() in ("off", "0", "none")
+                                      else H.parse_duration(args.timebox))
+        if args.timebox_grace is not None:
+            self.s.timebox_grace = max(1, args.timebox_grace)
         self._sched_stop = self._sched_wake = None
         self._sched_seen, self._sched_cache = {}, (0, [])
         if args.resume:
@@ -231,7 +234,8 @@ class App:
             diff = config.profile_diff(self.s, p["data"])
             d = p["data"]
             t.add_row(Text(("  ● " if not diff else "    ") + p["name"], style="ok" if not diff else "bold"),
-                      Text(f"{d.get('model') or '-'} · ctx {int(d.get('num_ctx') or 0) // 1024}K · "
+                      Text("built-in · " + p["desc"] if p["builtin"] else
+                           f"{d.get('model') or '-'} · ctx {int(d.get('num_ctx') or 0) // 1024}K · "
                            f"theme {d.get('theme', '-')} · soul {d.get('soul') or 'none'}", style="dim"),
                       Text("current" if not diff else "differs: " + ", ".join(diff[:5])
                            + (" …" if len(diff) > 5 else ""), style="dim"))
@@ -467,13 +471,28 @@ class App:
             self.agent.force_mode = None if arg in ("", "auto") else arg
             ui.notice(f"routing: {arg or 'auto'}", "ok")
         elif cmd == "/timebox":
-            if arg in ("", "off", "0", "none"):
-                self.agent.timebox_min = None
+            if arg in ("off", "0", "none"):
+                self.agent.timebox_min, s.timebox = None, 0.0
+                config.save_settings(s)
                 ui.notice("timebox off (a time limit written in the task text still applies)", "ok")
+            elif arg.startswith("grace"):
+                try:
+                    s.timebox_grace = max(1, int(arg.split(None, 1)[1]))
+                    config.save_settings(s)
+                    ui.notice(f"timebox grace: {s.timebox_grace} steps after the time runs out", "ok")
+                except (IndexError, ValueError):
+                    ui.notice("usage: /timebox grace 5", "error")
+            elif not arg:
+                cur = f"{self.agent.timebox_min:.0f} min" if self.agent.timebox_min else "off"
+                ui.notice(f"timebox: {cur} · grace {s.timebox_grace} steps · hard stop "
+                          f"{'on' if s.on('timebox_stop') else 'off'}. Usage: /timebox 40m | 1.5h | off | grace 5", "info")
             else:
                 v = H.parse_duration(arg)
-                self.agent.timebox_min = v
-                ui.notice(f"timebox: {v:.0f} min per task" if v else "usage: /timebox 40m | 1.5h | off", "ok" if v else "error")
+                if v:
+                    self.agent.timebox_min, s.timebox = v, v
+                    config.save_settings(s)
+                ui.notice(f"timebox: {v:.0f} min per task (saved)" if v else "usage: /timebox 40m | 1.5h | off | grace 5",
+                          "ok" if v else "error")
         elif cmd == "/todo":
             if self.tb.todo:
                 ui.todo(self.tb.todo)
@@ -792,7 +811,7 @@ class App:
             flags.append("offline")
         if s.unsafe:
             flags.append("UNSAFE")
-        n_off = sum(1 for k in TR.KEYS if not s.on(k))
+        n_off = sum(1 for k in TR.KEYS if not s.on(k) and k not in TR.DEFAULT_OFF)
         if n_off:
             flags.append(f"{n_off} trick{'s' if n_off > 1 else ''} off")
         if s.tools_off:
@@ -926,7 +945,8 @@ def main(argv=None):
     ap.add_argument("--host", help="Ollama host (default: $OLLAMA_HOST)")
     ap.add_argument("--ctx", type=int, help="context window (num_ctx)")
     ap.add_argument("--think", choices=["on", "off", "auto"])
-    ap.add_argument("--timebox", help="time budget per task, e.g. 40m, 1.5h")
+    ap.add_argument("--timebox", help="time budget per task for this run, e.g. 40m, 1.5h, off (default: saved setting)")
+    ap.add_argument("--timebox-grace", type=int, help="model calls allowed after the timebox runs out (default 5)")
     ap.add_argument("--offline", action="store_true")
     ap.add_argument("--resume", nargs="?", const="last", help="resume the last (or given) session")
     ap.add_argument("-y", "--yes", action="store_true", help="auto-approve permission prompts (hard safety rings stay on)")

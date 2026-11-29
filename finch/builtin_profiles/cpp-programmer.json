@@ -1,0 +1,9 @@
+{
+ "description": "C/C++ work: C++ soul, gdb/lldb debugging, crash hints, 5-minute build timeout",
+ "soul": "cpp-programmer",
+ "bash_timeout": 300,
+ "tools_on": ["run_bash", "debug", "create_file", "edit_file", "search_files"],
+ "skills_on": ["cpp_project", "debugging", "bug_fix", "test_driven"],
+ "skills_hide": ["python_project"],
+ "tricks_on": ["debug_hint", "env_hints", "test_guard"]
+}

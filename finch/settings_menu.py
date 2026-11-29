@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import textwrap
 
-from . import config, osutil, scheduler as SCH, souls, themes, tools as T, tricks as TR
+from . import config, heuristics as H, osutil, scheduler as SCH, souls, themes, tools as T, tricks as TR
 
 TABS = ("General", "Tricks", "Tools", "Skills", "Theme", "Soul", "Schedule", "Profiles")
 GENERAL, TRICKS, TOOLS, SKILLS, THEME, SOUL, SCHEDULE, PROFILES = range(len(TABS))
@@ -22,7 +22,8 @@ BACK_DESC = "Return to the General tab (or backspace / 1)."
 
 
 class Item:
-    def __init__(self, key, label, kind, get, set=None, options=None, desc="", fmt=None, group=None, target=None, detail=""):
+    def __init__(self, key, label, kind, get, set=None, options=None, desc="", fmt=None, group=None, target=None, detail="",
+                 parse=None):
         self.key, self.label, self.kind = key, label, kind      # kind: bool|choice|int|action|nav|theme|header|locked|profile
         self.target = target                                     # nav: tab index to open
         self.get, self.set = get, set
@@ -31,6 +32,7 @@ class Item:
         self.detail = detail                                     # longer explanation under desc
         self.fmt = fmt or (lambda v: str(v))
         self.group = group
+        self.parse = parse                                       # int: custom-entry parser (text -> value)
 
 
 def _cycle(options, cur, step):
@@ -123,10 +125,20 @@ class SettingsMenu:
                  lambda v: setattr(app.agent, "force_mode", v), [None, "task", "chat"],
                  "Force every message to task or chat mode, or let Q&A layering decide (auto). Not persisted.",
                  fmt=lambda v: v or "auto"),
-            Item("timebox", "Timebox", "choice", lambda: app.agent.timebox_min,
-                 lambda v: setattr(app.agent, "timebox_min", v), [None, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0],
-                 "Per-task time budget with pacing nudges at 50/75/90%. Not persisted.",
-                 fmt=lambda v: "off" if not v else f"{v:.0f} min"),
+            Item("timebox", "Timebox", "int", lambda: float(app.agent.timebox_min or 0),
+                 self._set_timebox, [0.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 240.0],
+                 "Per-task time budget with pacing nudges at 50/75/90% (saved; --timebox overrides one run). "
+                 "Enter = custom, e.g. 150, 2.5h, off.",
+                 fmt=lambda v: "off" if not v else f"{v:g} min", parse=self._parse_timebox),
+            Item("timebox_grace", "Timebox grace", "int", lambda: s.timebox_grace,
+                 lambda v: setattr(s, "timebox_grace", max(1, int(v))), [1, 3, 5, 10, 20],
+                 "Model calls allowed after the timebox runs out before the run stops (hard stop on). "
+                 "The last one offers only finish. Enter = custom.", fmt=lambda v: f"{v} steps"),
+            Item("timebox_stop", "Timebox hard stop", "bool", lambda: s.on("timebox_stop"),
+                 lambda v: s.set_trick("timebox_stop", v),
+                 desc="When the timebox runs out, the model gets the grace steps (Timebox grace) to finish, then the run stops. "
+                      "Off: the timebox only paces the run. Same switch as Tricks › Timebox hard stop.",
+                 detail=TR.DETAILS.get("timebox_stop", "")),
             Item("offline", "Offline mode", "bool", lambda: s.offline, lambda v: setattr(s, "offline", v),
                  desc="Web tools are not assembled into the prompt at all."),
             Item("verbose", "Verbose output", "bool", lambda: s.verbose, lambda v: (setattr(s, "verbose", v),
@@ -145,6 +157,20 @@ class SettingsMenu:
             Item("_sys_reset", "Reset system prompt", "action", lambda: None, lambda v: self._sys_reset(),
                  desc="Delete your text and go back to the built-in system prompt."),
         ]
+
+    def _set_timebox(self, v):
+        v = float(v or 0)
+        self.s.timebox = v
+        self.app.agent.timebox_min = v or None
+
+    @staticmethod
+    def _parse_timebox(text):
+        if text in ("off", "none", "0"):
+            return 0.0
+        v = H.parse_duration(text)
+        if v is None:
+            raise ValueError(text)
+        return v
 
     def _sys_summary(self):
         text = (self.s.system_prompt or "").strip()
@@ -313,7 +339,9 @@ class SettingsMenu:
     def _prof_summary(self):
         profs = config.list_profiles()
         cur = next((p["name"] for p in profs if not config.profile_diff(self.s, p["data"])), None)
-        return (f"{len(profs)} saved" if profs else "none saved") + (f", current: {cur}" if cur else "")
+        n = sum(1 for p in profs if not p["builtin"])
+        return (f"{n} saved" if n else "none saved") + f" + {len(profs) - n} built-in" * (len(profs) > n) \
+            + (f", current: {cur}" if cur else "")
 
     def profile_items(self):
         profs = config.list_profiles()
@@ -327,9 +355,11 @@ class SettingsMenu:
         for p in profs:
             diff = config.profile_diff(self.s, p["data"])
             out.append(Item(p["name"], p["name"], "profile", lambda: None,
-                            desc=("Matches the current settings." if not diff else
-                                  "Differs from the current settings in: " + ", ".join(diff) + ".")
-                                 + f"  ·  {p['path']}"))
+                            desc=(p["desc"] + "  ·  " if p["desc"] else "")
+                                 + ("Matches the current settings." if not diff else
+                                    "Differs from the current settings in: " + ", ".join(diff) + ".")
+                                 + ("  ·  built-in: keeps your model, theme and other toggles"
+                                    if p["builtin"] else f"  ·  {p['path']}")))
         return out
 
     def _prof_req(self, kind, name=None):
@@ -352,9 +382,14 @@ class SettingsMenu:
                 config.save_profile(self.s, name)
                 self.flash = f"saved profile '{name}'"
                 return
-            act = choose(self.app, f"Profile '{name}'", [("load", "Load it (replaces the current settings)"),
-                                                         ("update", "Update it with the current settings"),
-                                                         ("delete", "Delete…"), ("cancel", "Back")])
+            if config.is_builtin_profile(name):
+                acts = [("load", "Load it (changes only the settings it lists)"),
+                        ("update", "Save the current settings under this name (replaces the built-in for you)"),
+                        ("cancel", "Back")]
+            else:
+                acts = [("load", "Load it (replaces the current settings)"),
+                        ("update", "Update it with the current settings"), ("delete", "Delete…"), ("cancel", "Back")]
+            act = choose(self.app, f"Profile '{name}'", acts)
             if act == "load":
                 self.flash = self.app.load_profile(name)
                 try:
@@ -496,6 +531,8 @@ class SettingsMenu:
                 return [("", "")]
             d = p["data"]
             mark = [("class:sm.on", "  ✓ current")] if not config.profile_diff(self.s, d) else []
+            if p["builtin"]:
+                return [("class:sm.desc", f"built-in · soul {d.get('soul') or 'none'}")] + mark
             return [("class:sm.desc", f"{d.get('model') or '-'} · ctx {int(d.get('num_ctx') or 0) // 1024}K · "
                                       f"{d.get('theme', '-')} · soul {d.get('soul') or 'none'}")] + mark
         if it.kind == "job":
@@ -656,8 +693,10 @@ class SettingsMenu:
                 it = self.edit_request
                 try:
                     from prompt_toolkit import prompt
-                    v = prompt(f"  {it.label} [{it.get()}] › ").strip().lower()
-                    if v:
+                    v = prompt(f"  {it.label} [{it.fmt(it.get())}] › ").strip().lower()
+                    if v and it.parse:
+                        it.set(it.parse(v))
+                    elif v:
                         mult = 1
                         if v.endswith("k"):          # "64k" -> 65536
                             v, mult = v[:-1], 1024

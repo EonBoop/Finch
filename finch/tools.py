@@ -15,9 +15,9 @@ import subprocess
 import tempfile
 import time
 
-from . import config, docs, osutil
+from . import config, debugger, docs, osutil
 from .llm import Cancelled
-from .safety import safe_path
+from .safety import DELETE_VERBS, modify_targets, safe_path
 
 
 def _f(name, desc, props, req=None):
@@ -31,7 +31,7 @@ S, B, N = {"type": "string"}, {"type": "boolean"}, {"type": "number"}
 ARR = {"type": "array", "items": {"type": "string"}}
 
 ENABLE_TOOLS_DESC = "Enable advanced tools on demand: "
-ENABLE_LISTED = ("run_python", "append_file", "delete_file", "search_files", "web_search", "web_fetch",
+ENABLE_LISTED = ("run_python", "debug", "append_file", "delete_file", "search_files", "web_search", "web_fetch",
                  "memory_store", "memory_recall", "mcp_call", "spawn_agent")
 
 CORE_TOOLS = [
@@ -53,6 +53,11 @@ CORE_TOOLS = [
 ADVANCED_TOOLS = [
     _f("run_python", "Run Python code (cwd=workspace). Prefer it over shell one-liners for data/text processing",
        {"code": S}),
+    _f("debug", "Run a program under a debugger (gdb/lldb for compiled C/C++, pdb for .py or '-m module'). At each "
+       "breakpoint ('file:line', 'func', 'file:line if i == 3') or crash it prints location, backtrace and locals, "
+       "runs commands (gdb style: 'p expr', 'next', 'step', 'finish', 'up') and continues; max 5 stops. "
+       "Build C/C++ with -g -O0 first",
+       {"target": S, "args": S, "breakpoints": ARR, "commands": ARR, "stdin": S}, ["target"]),
     _f("append_file", "Append text to the end of a file", {"path": S, "content": S}),
     _f("delete_file", "Delete a file (moved to trash, recoverable)", {"path": S}),
     _f("search_files", "Regex content search in a directory", {"path": S, "pattern": S}),
@@ -75,14 +80,14 @@ READ_FILE_OFFICE["function"]["description"] = (
     "Read a file's content; also extracts the text of .xlsx/.docx/.pptx/.pdf (spreadsheets as numbered rows, "
     "no libraries needed). Optional start_line/end_line to read a range")
 ONLINE_TOOLS = {"web_search", "web_fetch", "web_search_multi"}
-MUTATING = ("create_file", "edit_file", "append_file", "delete_file", "run_bash", "run_python", "spawn_agent")
-PRODUCTIVE = ("create_file", "edit_file", "append_file", "run_bash", "run_python", "spawn_agent", "finish")
+MUTATING = ("create_file", "edit_file", "append_file", "delete_file", "run_bash", "run_python", "debug", "spawn_agent")
+PRODUCTIVE = ("create_file", "edit_file", "append_file", "run_bash", "run_python", "debug", "spawn_agent", "finish")
 
 REQ_ARGS = {"create_file": ["path", "content"], "read_file": ["path"], "edit_file": ["path", "old", "new"],
             "list_dir": ["path"], "run_bash": ["command"], "run_python": ["code"],
             "append_file": ["path", "content"], "delete_file": ["path"], "todo": ["action"],
             "skills": ["action"], "finish": ["summary"], "search_files": ["path", "pattern"],
-            "web_search": ["query"], "web_fetch": ["url"], "spawn_agent": ["task"]}
+            "web_search": ["query"], "web_fetch": ["url"], "spawn_agent": ["task"], "debug": ["target"]}
 
 
 
@@ -116,6 +121,7 @@ ALIASES = {
     "task_complete": "finish", "attempt_completion": "finish",
     "subagent": "spawn_agent", "spawn_subagent": "spawn_agent", "delegate": "spawn_agent",
     "delegate_task": "spawn_agent", "run_agent": "spawn_agent",
+    "debugger": "debug", "gdb": "debug", "lldb": "debug", "pdb": "debug", "run_debugger": "debug",
 }
 ARG_ALIASES = {
     "path": ("file_path", "filepath", "filename", "file", "dir", "directory", "target_file"),
@@ -126,6 +132,9 @@ ARG_ALIASES = {
     "code": ("script", "source", "python"),
     "summary": ("result", "message", "answer", "text"),
     "task": ("prompt", "description", "instructions", "goal", "subtask"),
+    "target": ("program", "binary", "executable", "file", "path", "script"),
+    "breakpoints": ("breakpoint", "breaks", "bp"),
+    "commands": ("cmds", "command"),
 }
 
 # ---- crawl guard v2 (byte budget; never refuses) ----
@@ -224,15 +233,51 @@ def format_bash_out(rc, out, err, small=False, hints=True):
     return res
 
 
-def _run_proc(cmd, cwd, timeout, shell=True, env=None):
-    """shell=True runs cmd (a string) in the platform shell (osutil.shell_path); else cmd is argv."""
+NATIVE_CRASH_RC = {139, 134, 136, 132, 135, -11, -6, -8, -4, -7, 3221225477, -1073741819}   # SEGV ABRT FPE ILL BUS
+NATIVE_CRASH_RE = re.compile(r"Segmentation fault|core dumped|Aborted|stack smashing detected|double free|"
+                             r"free\(\): invalid|AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:|"
+                             r"Floating point exception|Bus error|Illegal instruction|terminate called after")
+
+
+ASSERT_FAIL_RE = re.compile(r"Assertion [`'\"].*[`'\"] failed|Assertion failed[:!]|\bassertion .* failed\b", re.I)
+REAL_CRASH_RE = re.compile(r"Segmentation fault|stack smashing|double free|free\(\): invalid|AddressSanitizer|"
+                           r"UndefinedBehaviorSanitizer|runtime error:|Floating point exception|Bus error|"
+                           r"Illegal instruction")
+
+
+def crash_hint(cmd, rc, text):
+    """Hint for a native crash in run_bash output (debug_hint trick); '' when there was none."""
+    if rc == 0 or not (rc in NATIVE_CRASH_RC or NATIVE_CRASH_RE.search(text)):
+        return ""
+    if re.search(r"\b(python3?|py|pytest)\b", cmd) and "Traceback" in text:
+        return ""
+    if ASSERT_FAIL_RE.search(text) and not REAL_CRASH_RE.search(text):
+        return ("\n[hint: an assert() failed: that is a check that did not hold, not a crash. The message names the "
+                "file:line and the condition. Print the actual value next to the expected one, check the expected "
+                "value against the spec (a test you wrote yourself can be the thing that is wrong), then fix one or the other.]")
+    prog = None
+    for tok in reversed(re.split(r"\s*(?:&&|;|\|\|)\s*", cmd.strip())):
+        first = (tok.split() or [""])[0]
+        if first.startswith(("./", ".\\")) or first.endswith(".exe"):
+            prog = tok.split()
+            break
+    call = (f"debug(target=\"{prog[0]}\"" + (f", args=\"{' '.join(prog[1:])}\"" if len(prog) > 1 else "") + ")"
+            if prog else "debug(target=\"./yourprogram\")")
+    return ("\n[hint: the program crashed natively. Don't guess: build it with debug info (g++ -g -O0 ...), then "
+            f"{call} shows the crashing line, the backtrace and the local variables.]")
+
+
+def _run_proc(cmd, cwd, timeout, shell=True, env=None, merge=False):
+    """shell=True runs cmd (a string) in the platform shell (osutil.shell_path); else cmd is argv.
+    merge=True sends stderr into stdout (keeps a debugger transcript in order)."""
     env = osutil.child_env(env, PAGER="cat", GIT_PAGER="cat")
     args, use_shell = osutil.shell_command(cmd) if shell else (cmd, False)
     proc = subprocess.Popen(args, shell=use_shell, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **osutil.hidden_group())
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge else subprocess.PIPE,
+                            **osutil.hidden_group())
     try:
         ob, eb = proc.communicate(timeout=timeout)
-        return proc.returncode, decode_console(ob), decode_console(eb), False
+        return proc.returncode, decode_console(ob), decode_console(eb or b""), False
     except subprocess.TimeoutExpired:
         # killing only the shell leaves grandchildren holding the pipe: kill the tree
         osutil.kill_proc_tree(proc)
@@ -240,7 +285,7 @@ def _run_proc(cmd, cwd, timeout, shell=True, env=None):
             ob, eb = proc.communicate(timeout=10)
         except Exception:
             ob, eb = b"", b""
-        return proc.returncode or 1, decode_console(ob), decode_console(eb), True
+        return proc.returncode or 1, decode_console(ob), decode_console(eb or b""), True
     except KeyboardInterrupt:
         osutil.kill_proc_tree(proc)
         raise
@@ -345,6 +390,21 @@ def bash_snapshot(cmd, workdir, rollback, quiet_redirects=False):
         if len(out) >= 20:
             break
     return out
+
+
+def shell_delete_targets(cmd, workdir):
+    """Existing files a shell rm/unlink/del would remove, globs expanded against the workdir."""
+    out = []
+    for t in modify_targets(cmd, DELETE_VERBS):
+        p = os.path.join(workdir, os.path.expanduser(t))
+        for rp in (glob.glob(p) if any(c in t for c in "*?[") else [p])[:200]:
+            rp = os.path.realpath(rp)
+            if os.path.isfile(rp) and rp not in out:
+                out.append(rp)
+    return out
+
+
+FILE_TOOLS_PATH = ("create_file", "read_file", "edit_file", "append_file", "delete_file", "list_dir", "search_files")
 
 
 def walk_files(root, limit=20000, skip=None):
@@ -651,11 +711,14 @@ def web_fetch(url, workdir):
         return f"[web_fetch error: {e}]"
 
 
+OPT_ARGS = {"debug": ["breakpoints", "commands"]}     # optional args that still get alias mapping
+
+
 def normalize_args(name, args):
     """Accept common argument-name variants instead of failing on a missing key."""
     if not isinstance(args, dict):
         return {}
-    req = REQ_ARGS.get(name, [])
+    req = REQ_ARGS.get(name, []) + OPT_ARGS.get(name, [])
     for canon, alts in ARG_ALIASES.items():
         if canon in req and canon not in args:
             for a in alts:
@@ -682,6 +745,7 @@ class ToolBox:
         self.workdir = os.path.abspath(workdir)
         self.rollback = Rollback(self.workdir, enabled=lambda: self.s.on("backups"))
         self.crawl = {}
+        self.deleted = set()  # real paths removed this turn (delete_file or a shell rm): not "missing" output
         self.partial = {}     # real path -> [total lines, [(first, last) line ranges the model has seen]]
 
     def p(self, path):
@@ -711,7 +775,9 @@ class ToolBox:
             fn = getattr(self, "t_" + name, None)
             if fn is None:
                 return f"[unknown tool: {name}. Available: {', '.join(sorted(ALL_BUILTIN))}]"
-            return fn(args)
+            note = self._strip_workdir_prefix(name, args) if self.s.on("workdir_prefix") else ""
+            res = fn(args)
+            return res + note if note and isinstance(res, str) else res
         except KeyError as e:
             req = REQ_ARGS.get(name, [])
             got = list(args)
@@ -731,6 +797,20 @@ class ToolBox:
             raise
         except Exception as e:
             return f"[tool error: {type(e).__name__}: {e}]"
+
+    def _strip_workdir_prefix(self, name, args):
+        """`proj/app.py` while the workdir already is proj/ (and has no proj/ inside): the model
+        repeated the workdir name. Drop it so the file lands where the model meant."""
+        if name not in FILE_TOOLS_PATH or not isinstance(args.get("path"), str):
+            return ""
+        path = args["path"].replace("\\", "/")
+        base = os.path.basename(self.workdir.rstrip("/\\"))
+        head, _, rest = path.partition("/")
+        if not rest or head != base or os.path.isabs(path) or os.path.exists(os.path.join(self.workdir, head)):
+            return ""
+        args["path"] = rest
+        return (f"\n[note: the working directory already is {base}/, so '{path}' was taken as '{rest}'. "
+                f"Use paths relative to it.]")
 
     # ---- files ----
     def t_create_file(self, a):
@@ -913,6 +993,7 @@ class ToolBox:
         if os.path.isdir(real):
             return f"[delete_file only deletes files; '{path}' is a directory]"
         where = self.rollback.trash(real)
+        self.deleted.add(real)
         if where is None:
             return f"[deleted {path} (permanently: backups are off)]"
         return f"[deleted {path} -> moved to {where} (recoverable)]"
@@ -966,13 +1047,26 @@ class ToolBox:
         cmd = re.sub(r'\\\\+"', '"', cmd)
         snapped = (bash_snapshot(cmd, self.workdir, self.rollback, self.s.on("quiet_redirects"))
                    if self.s.on("backups") else [])
+        doomed = shell_delete_targets(cmd, self.workdir)
+        if doomed and self.s.on("backups"):
+            wd = os.path.realpath(self.workdir) + os.sep
+            for rp in doomed:
+                if rp.startswith(wd) and f"{os.sep}.finch{os.sep}" not in rp and len(snapped) < 50:
+                    try:
+                        self.rollback.backup(rp)
+                        snapped.append(os.path.basename(rp))
+                    except Exception:
+                        pass
         self._scripted(cmd)
         rc, out, err, timed_out = _run_proc(cmd, self.workdir, self.s.bash_timeout)
+        self.deleted.update(rp for rp in doomed if not os.path.exists(rp))
         if timed_out:
             out = out[:4000] + f"\n[timed out after {self.s.bash_timeout}s; process tree killed]"
         res = format_bash_out(rc, out, err, self.small_model, self.s.on("env_hints"))
         if snapped:
-            res += f"\n[auto-backup before in-place rewrite: {', '.join(snapped)} -> .finch/backups/]"
+            res += f"\n[auto-backup before rewrite/delete: {', '.join(snapped)} -> .finch/backups/]"
+        if self.s.on("debug_hint") and self.s.tool_on("debug"):
+            res += crash_hint(cmd, rc, out + err)
         if self.s.on("env_hints") and re.search(r"(^|\s)(python3?|node|npm|top|vim?|nano|less|more)\s*$", cmd.strip()):
             res += "\n[hint: interactive programs get no stdin here; pass a script/arguments instead.]"
         return res
@@ -995,6 +1089,13 @@ class ToolBox:
                 os.remove(script)
             except OSError:
                 pass
+
+    def t_debug(self, a):
+        self._scripted(" ".join(map(str, a.values())))
+
+        def runner(argv, cwd, timeout, extra):
+            return _run_proc(argv, cwd, timeout, shell=False, env=dict(os.environ, **extra), merge=True)
+        return debugger.run(a, self.workdir, self.s.bash_timeout, self.s.python, runner)
 
     # ---- plan / meta ----
     def t_todo(self, a):
@@ -1140,8 +1241,10 @@ _TECH_NAMES = {"node.js", "next.js", "vue.js", "react.js", "three.js", "d3.js", 
 CLAIM_SKIP_DIRS = {".git", ".finch", "node_modules", "__pycache__", ".venv", "venv"}
 
 
-def missing_files_in_text(text, workdir):
-    """File names mentioned in text that do not exist anywhere below the workdir."""
+def missing_files_in_text(text, workdir, ignore=()):
+    """File names mentioned in text that do not exist anywhere below the workdir. `ignore`: real
+    paths the agent deleted itself ("removed app.log" is a report, not a claim)."""
+    gone = {os.path.basename(p).lower() for p in ignore}
     raw = {m.group(0) for m in FILE_TOKEN.finditer(text or "") if m.group(0).lower().endswith(ARTIFACT_EXTS)}
     toks = {}
     for r in raw:
@@ -1164,6 +1267,8 @@ def missing_files_in_text(text, workdir):
         if names is None:
             names = [os.path.basename(f).lower() for f in walk_files(workdir, skip=CLAIM_SKIP_DIRS)]
         base = os.path.basename(tok).lower()
+        if base in gone:
+            continue
         if base in names or any(base.endswith(n) for n in names if len(n) > 3):
             continue
         missing.append(tok)

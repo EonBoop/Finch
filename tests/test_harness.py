@@ -1,4 +1,5 @@
 import os
+import re
 import sys as _sys
 import threading
 import time
@@ -279,12 +280,17 @@ class FakeLLM:
     def __init__(self, script):
         self.script = list(script)
         self.calls = []
+        self.tool_sets = []
+        self.finish_only_reply = None
 
     def show(self, model):
         return {}
 
     def chat(self, model, messages, tools=None, stream=True, on_token=None, on_think=None, num_ctx=None, cancel=None):
         self.calls.append([dict(m) for m in messages])
+        self.tool_sets.append([x["function"]["name"] for x in tools or []])
+        if self.finish_only_reply and self.tool_sets[-1] == ["finish"]:
+            return {"message": {"role": "assistant", "content": self.finish_only_reply}, "prompt_eval_count": 100}
         if not tools and not stream:     # compaction / wrap-up
             return {"message": {"content": "summary"}}
         step = self.script.pop(0) if self.script else ("finish", {"summary": "done"})
@@ -1396,7 +1402,7 @@ def test_profile_save_load_roundtrip(tmp_path):
     s.set_trick("self_check", False)
     s.set_tool("run_bash", False)
     path = config.save_profile(s, "work")
-    assert path.startswith(config.PROFILES_DIR) and [p["name"] for p in config.list_profiles()] == ["work"]
+    assert path.startswith(config.PROFILES_DIR) and [p["name"] for p in config.list_profiles(include_builtin=False)] == ["work"]
     s2 = settings(model="small:4b")
     s2.host = "http://other:11434"
     assert "model" in config.profile_diff(s2, config.load_profile("work"))
@@ -1451,7 +1457,7 @@ def test_settings_profiles_tab(tmp_path):
     s.model = "b:2b"
     assert "model" in next(it for it in m.items() if it.key == "one").desc
     m.tab = SM.GENERAL
-    assert next(it for it in m.items() if it.key == "_nav_prof").get() == "1 saved"
+    assert next(it for it in m.items() if it.key == "_nav_prof").get() == "1 saved + 2 built-in"
 
 
 def test_skill_index_inlines_names_and_loads_in_one_call(tmp_path, skills_home):
@@ -1489,6 +1495,64 @@ def test_skill_requires_hides_unusable_skills(tmp_path, skills_home):
     assert a.tb.run("skills", {"name": "bug_fix"}).startswith("### SKILL: bug_fix")
 
 
+def test_code_diagrams_skill_script_writes_import_and_class_diagrams(tmp_path, skills_home):
+    """The script the skill tells the model to run as is must run and draw only real modules and classes."""
+    body = T.load_skill("code_diagrams", str(tmp_path))
+    assert body.startswith("### SKILL: code_diagrams")
+    code = body.split("```\n", 2)[1]
+    files = {"pkg/__init__.py": "", "pkg/core.py": "from . import util\nimport json\nclass Base:\n    pass\n",
+             "pkg/util.py": "", "pkg/cli.py": "from pkg.core import Base\nclass App(Base):\n    def f(self):\n"
+                                              "        return Helper()\nclass Helper:\n    pass\n",
+             "web/index.ts": 'import {a} from "./lib/api";\nconst d = require("./lib/db.js");\n',
+             "web/lib/api.ts": "export class Api {}\nclass Shop extends Api { f() { return new Cart(); } }\nclass Cart {}\n",
+             "web/lib/db.js": 'import x from "react";\n'}
+    for rel, txt in files.items():
+        os.makedirs(os.path.dirname(tmp_path / rel), exist_ok=True)
+        (tmp_path / rel).write_text(txt, encoding="utf-8")
+    a, _ = make_agent(tmp_path, [])
+    out = a.tb.run("run_python", {"code": code})
+    assert "7 modules, 4 imports, 6 classes (6 drawn), 4 class links" in out, out
+    md = (tmp_path / "docs" / "diagrams.md").read_text(encoding="utf-8")
+    graph, classes = md.split("```mermaid\n")[1:]
+    for edge in ("m_pkg_core --> m_pkg_util", "m_pkg_cli --> m_pkg_core",
+                 "m_web_index --> m_web_lib_api", "m_web_index --> m_web_lib_db"):
+        assert edge in graph
+    for rel in ("Base <|-- App", "App --> Helper", "Api <|-- Shop", "Shop --> Cart"):
+        assert rel in classes
+    assert "Api --> Cart" not in classes and md.count("TODO:") == 2
+    files = {"pkg/message.py": "", "pkg/mime/__init__.py": "", "pkg/mime/message.py": "from .. import message\n",
+             "pkg/feed.py": "from pkg import message, util\n"}       # same short name in two packages
+    for rel, txt in files.items():
+        os.makedirs(os.path.dirname(tmp_path / rel), exist_ok=True)
+        (tmp_path / rel).write_text(txt, encoding="utf-8")
+    for root in (".", "pkg"):                                           # ROOT may also be the package itself
+        a.tb.run("run_python", {"code": code.replace('ROOT, OUT = "."', f'ROOT, OUT = "{root}"')})
+        graph = (tmp_path / "docs" / "diagrams.md").read_text(encoding="utf-8").split("```mermaid\n")[1]
+        p = "m_pkg_" if root == "." else "m_"
+        for edge in ("mime_message --> {p}message", "feed --> {p}message", "feed --> {p}util"):
+            assert (p + edge.format(p=p)) in graph, graph
+        assert "--> " + p + "mime_message" not in graph and "__init__" not in graph.split("-->", 1)[1]
+    for rel in ("pkg/core.py", "pkg/cli.py", "web/lib/api.ts"):
+        (tmp_path / rel).write_text("", encoding="utf-8")
+    a.tb.run("run_python", {"code": code})
+    assert "classDiagram" not in (tmp_path / "docs" / "diagrams.md").read_text(encoding="utf-8")   # empty one won't parse
+    (tmp_path / "pkg" / "big.py").write_text("".join(f"class C{i}:\n    pass\n" for i in range(40))
+                                             + "class Hub:\n    x = [C1, C2]\n", encoding="utf-8")
+    assert "41 classes (30 drawn)" in a.tb.run("run_python", {"code": code})   # a wall of boxes is unreadable
+    md = (tmp_path / "docs" / "diagrams.md").read_text(encoding="utf-8")
+    assert "The 30 most connected of 41 classes." in md and "Hub --> C1" in md and md.count("    class ") == 30
+
+
+def test_skill_preload_puts_code_diagrams_into_diagram_tasks(tmp_path, skills_home):
+    a, llm = make_agent(tmp_path, [])
+    a.run_turn("draw architecture diagrams of this codebase in ARCHITECTURE.md")
+    first = [m["content"] for m in llm.calls[0] if m["role"] == "user"][-1]
+    assert "### SKILL: code_diagrams" in first and "### SKILL: delegate" not in first
+    a2, llm2 = make_agent(tmp_path, [])
+    a2.run_turn("write a diagram of the office seating plan to plan.md")
+    assert "SKILL" not in [m["content"] for m in llm2.calls[0] if m["role"] == "user"][-1]
+
+
 def test_skill_preload_puts_delegate_into_subagent_tasks(tmp_path, skills_home):
     a, llm = make_agent(tmp_path, [("spawn_agent", {"task": "delegate nothing, just list the files"}),
                                    ("list_dir", {"path": "."})])
@@ -1512,7 +1576,8 @@ def test_builtin_skills_stay_small():
     assert len(builtin) < T.SKILL_INDEX_MAX          # room left for the user's own skills
     for i in builtin:
         assert 0 < len(i["desc"]) <= 80, i["name"]  # skills_def cuts descriptions at 80
-        assert len(T.read_text(i["path"])) <= 1000, i["name"]
+        prose = re.sub(r"(?ms)^```\n.*?^```\n", "", T.read_text(i["path"]))   # a verbatim script isn't steps
+        assert len(prose) <= 1000, i["name"]
 
 
 def test_create_import_edit_delete_skills(tmp_path, skills_home):
@@ -1647,6 +1712,8 @@ def test_spawn_limit_off_switch_and_routing(tmp_path):
     assert {"agent", "file", "code", "web"} <= H.route_categories("use a subagent for this")
     assert H.route_categories("delegate the python tests") >= {"agent", "code", "file"}
     assert "spawn_agent" in H.CATEGORY_TOOLS["agent"]
+    assert "diagram" in H.route_categories("Draw architecture diagrams for this code in ARCHITECTURE.md")
+    assert "diagram" not in H.route_categories("draw a diagram of my home network")
 
 
 @pytest.mark.parametrize("text,qa", [
@@ -1709,3 +1776,686 @@ def test_sensitive_read_inside_workdir_needs_no_confirmation(tmp_path):
     assert g.check("create_file", {"path": "credentials.json"}, str(tmp_path))      # writes still refused
     assert g.check("read_file", {"path": os.path.expanduser("~/.ssh/id_rsa")}, str(tmp_path))
     assert len(asked) == 1
+
+
+# ---------------- debug tool (gdb / lldb / pdb) ----------------
+from finch import debugger as DBG
+
+BUGGY_PY = '''def average(nums):
+    total = 0
+    for n in nums:
+        total += n
+    return total / len(nums)
+
+
+def report(groups):
+    out = {}
+    for name, nums in groups.items():
+        out[name] = average(nums)
+    return out
+
+
+if __name__ == "__main__":
+    print(report({"a": [1, 2, 3], "b": []}))
+'''
+
+
+def test_debug_pure_helpers():
+    assert DBG.lang_of("main.py") == "python" and DBG.lang_of("-m pytest") == "python"
+    assert DBG.lang_of("./app") == "native" and DBG.lang_of("build/app.exe") == "native"
+    assert DBG.parse_break("a.cpp:12 if i == 3") == ("a.cpp:12", "i == 3")
+    assert DBG.parse_break("parse") == ("parse", None)
+    assert DBG.to_lldb("info locals") == "frame variable" and DBG.to_lldb("bt") == "bt 10"
+    assert DBG.to_lldb("print x[2]") == "p x[2]" and DBG.to_lldb("p y") == "p y"
+    assert DBG.as_list("p a; p b") == ["p a", "p b"] and DBG.as_list(None) == []
+    script = DBG.unrolled(["bt", "p x", "next"], max_stops=2)
+    assert script == ["bt", "info locals", "p x", "next", "continue"] * 2
+    argv = DBG.gdb_argv("gdb", "./app", ["1"], ["a.cpp:3 if n > 1"], ["bt"], "/tmp/in.txt")
+    assert argv[:4] == ["gdb", "-q", "-nx", "-batch"] and argv[-3:] == ["--args", "./app", "1"]
+    assert "break a.cpp:3 if n > 1" in argv and 'run < "/tmp/in.txt"' in argv
+
+
+def test_debug_clean_cuts_spam_after_exit():
+    out = ("Breakpoint 1, main () at a.cpp:3\n(gdb) p x\n$1 = 2\n(gdb) continue\n"
+           "[Inferior 1 (process 42) exited normally]\n(gdb) bt\nNo stack.\n(gdb) p x\n"
+           'No symbol "x" in current context.\n')
+    text = DBG.clean("gdb", out)
+    assert text.endswith("exited normally]") and "No stack" not in text
+    rep = DBG.breakpoint_report("gdb", out + "Breakpoint 2 (zz.cpp:1) pending.\n", ["a.cpp:3", "zz.cpp:1"])
+    assert rep[1].endswith("hit 1 time") and "did not resolve" in rep[2]
+    lout = ("Process 9 stopped\n* thread #1, name = 'a', stop reason = breakpoint 1.1\n(lldb) bt 10\n"
+            "* thread #1, name = 'a', stop reason = breakpoint 1.1\nProcess 9 exited with status = 0 (0x0)\n"
+            "(lldb) bt 10\nerror: Command requires a process which is currently stopped.\n")
+    assert DBG.breakpoint_report("lldb", lout, ["main"])[1].endswith("hit 1 time")
+    assert "error:" not in DBG.clean("lldb", lout)
+
+
+def test_debug_python_post_mortem_without_breakpoints(tmp_path):
+    (tmp_path / "calc.py").write_text(BUGGY_PY, encoding="utf-8")
+    r = box(tmp_path).run("debug", {"target": "calc.py"})
+    assert r.startswith("[debugger: pdb · calc.py]")
+    assert "ZeroDivisionError" in r and "Post-mortem" in r and "calc.py:5" in r
+    assert "nums = []" in r and "total = 0" in r            # the locals where it died
+    assert "bdb.py" not in r and "debug_driver" not in r      # the debugger's own frames are hidden
+    from finch.agent import is_tool_error
+    assert not is_tool_error(r, "debug")
+
+
+def test_debug_python_breakpoints_conditions_and_stepping(tmp_path):
+    (tmp_path / "calc.py").write_text(BUGGY_PY, encoding="utf-8")
+    r = box(tmp_path).run("debug", {"target": "calc.py", "breakpoints": ["calc.py:11 if not nums", "average", "x.py:1"],
+                                    "commands": ["p name", "step"]})
+    assert "Breakpoint 2, stop 1: average() at calc.py:2" in r          # function breakpoint: first body line
+    assert "Breakpoint 1, stop 2: report() at calc.py:11" in r and "name = 'b'" in r
+    assert "name = 'a'" not in r                             # the condition skipped the first group
+    assert "Stepped to: average() at calc.py:3" in r         # `step` inside a stop
+    assert "*** breakpoint 'x.py:1': no file" in r
+    assert "1: calc.py:11 if not nums: hit 1 time" in r and "2: average (calc.py:1): hit 2 times" in r
+
+
+def test_debug_python_module_stdin_and_errors(tmp_path):
+    (tmp_path / "echo_in.py").write_text("import sys\nline = sys.stdin.readline()\nprint('got', line.strip())\n",
+                                         encoding="utf-8")
+    tb = box(tmp_path)
+    r = tb.run("debug", {"target": "-m echo_in", "stdin": "hello\n", "breakpoints": ["echo_in.py:3"],
+                         "commands": ["p line"]})
+    assert "'hello\\n'" in r and "got hello" in r and "exited normally" in r
+    assert tb.run("debug", {"target": "nope.py"}).startswith("[debug error: no such file")
+    assert "source code" in tb.run("debug", {"target": "main.cpp"})
+    assert tb.run("debug", {"target": "./missing"}).startswith("[debug error: no such program")
+    assert tb.run("gdb", {"program": "nope.py"}).startswith("[debug error")    # aliases
+
+
+def test_debug_tool_switch_safety_and_skill(tmp_path):
+    tb = box(tmp_path)
+    assert "debug" in T.ENABLE_LISTED and "debug" in H.CATEGORY_TOOLS["debug"]
+    assert "debug" in H.route_categories("my C++ program segfaults")
+    assert "safety" in tb.run("debug", {"target": "./a", "commands": ["shell rm -rf /"]})
+    assert "debugging" not in tb.hidden_skills()
+    tb.s.set_tool("debug", False)
+    assert "turned off" in tb.run("debug", {"target": "a.py"}) and "debugging" in tb.hidden_skills()
+
+
+def test_crash_hint():
+    h = T.crash_hint("g++ -g -o a a.cpp && ./a 3", 139, "")
+    assert 'debug(target="./a", args="3")' in h
+    assert T.crash_hint("make", 2, "error: expected ';'") == ""
+    assert T.crash_hint("python3 x.py", 1, "Traceback (most recent call last)\n... Aborted") == ""
+    assert "debug(" in T.crash_hint("./run.sh", 1, "free(): invalid pointer\nAborted (core dumped)")
+
+
+def test_crash_hint_in_run_bash_respects_trick(tmp_path):
+    tb = box(tmp_path)
+    script = "import os; os.abort()"
+    (tmp_path / "boom.py").write_text(script, encoding="utf-8")
+    cmd = f'"{_sys.executable}" boom.py'
+    assert "[hint: the program crashed natively" in tb.run("run_bash", {"command": cmd}) or OS.IS_WIN
+    tb.s.set_trick("debug_hint", False)
+    assert "crashed natively" not in tb.run("run_bash", {"command": cmd})
+
+
+def _native_toolchain():
+    import shutil
+    return shutil.which("g++") and DBG.native_debugger()[0]
+
+
+@pytest.mark.skipif(not _native_toolchain(), reason="needs g++ and gdb or lldb")
+@pytest.mark.parametrize("kind", ["gdb", "lldb"])
+def test_debug_native_crash_and_breakpoint(tmp_path, kind, monkeypatch):
+    import shutil
+    if not shutil.which(kind):
+        pytest.skip(f"{kind} not installed")
+    monkeypatch.setattr(DBG, "native_debugger", lambda: (kind, shutil.which(kind)))
+    (tmp_path / "c.cpp").write_text(
+        "#include <cstdio>\nint sum(int n) {\n    int t = 0;\n    for (int i = 0; i < n; i++) {\n        t += i;\n"
+        "    }\n    return t;\n}\nint main() {\n    int s = sum(4);\n    int *p = nullptr;\n    *p = s;\n"
+        "    return 0;\n}\n", encoding="utf-8")
+    import subprocess
+    subprocess.run(["g++", "-g", "-O0", "-o", str(tmp_path / "c"), str(tmp_path / "c.cpp")], check=True)
+    tb = box(tmp_path)
+    r = tb.run("debug", {"target": "./c"})
+    assert r.startswith(f"[debugger: {kind}") and "SIGSEGV" in r and "c.cpp:12" in r and "s = 6" in r
+    r = tb.run("debug", {"target": "c", "breakpoints": ["c.cpp:5 if i == 2"], "commands": ["print t"]})
+    assert ("t = 1" in r) and "hit 1 time" in r
+
+
+# ---------------- built-in profiles ----------------
+def test_builtin_profiles_listed_and_merge(tmp_path):
+    names = {p["name"]: p for p in config.list_profiles()}
+    assert names["cpp-programmer"]["builtin"] and names["python-programmer"]["desc"]
+    s = settings(model="keep:7b", theme="dracula")
+    s.set_tool("debug", False)
+    s.set_tool("web_fetch", False)
+    s.set_trick("debug_hint", False)
+    config.apply_profile(s, config.load_profile("cpp-programmer"))
+    assert (s.model, s.theme, s.soul, s.bash_timeout) == ("keep:7b", "dracula", "cpp-programmer", 300)
+    assert s.tool_on("debug") and not s.tool_on("web_fetch")     # merge: only the listed tools change
+    assert s.on("debug_hint") and not s.skill_on("python_project") and s.skill_on("cpp_project")
+    assert config.profile_diff(s, config.load_profile("cpp-programmer")) == []
+    assert "soul" in config.profile_diff(s, config.load_profile("python-programmer"))
+    with pytest.raises(ValueError, match="built-in"):
+        config.delete_profile("cpp-programmer")
+    config.save_profile(s, "cpp-programmer")                     # a saved one shadows the built-in
+    p = next(p for p in config.list_profiles() if p["name"] == "cpp-programmer")
+    assert not p["builtin"] and config.delete_profile("cpp-programmer") and config.is_builtin_profile("cpp-programmer")
+
+
+def test_builtin_profile_souls_and_skills_exist(tmp_path):
+    for prof in ("cpp-programmer", "python-programmer"):
+        data = config.load_profile(prof)
+        assert souls.load(data["soul"], str(tmp_path)), prof
+        known = {i["name"] for i in T.skill_infos(str(tmp_path))}
+        assert set(data["skills_on"]) <= known and set(data["skills_hide"]) <= known
+        assert set(data["tools_on"]) <= set(T.ALL_BUILTIN)
+        assert set(data["tricks_on"]) <= set(TR.KEYS)
+
+
+# ---------------- critic ----------------
+def test_critic_is_off_by_default_and_switchable():
+    s = settings()
+    assert not s.on("critic") and s.on("self_check")
+    s.set_trick("critic", True)
+    assert s.on("critic")
+
+
+def test_critic_verdict_parsing():
+    assert H.critic_verdict("PASS: ran add(2, 3) -> 5", 2) == "pass"
+    assert H.critic_verdict("**FAIL** `python -c ...` printed 1, expected 2", 1) == "fail"
+    assert H.critic_verdict("Verdict: fail. add(-1, 1) crashed", 1) == "fail"
+    assert H.critic_verdict("FAIL: I think the naming is off", 0) == "unsure"     # no check run: not evidence
+    assert H.critic_verdict("Looks fine to me", 3) == "unsure"
+    assert H.critic_verdict(None, 3) == "unsure"
+
+
+def test_critic_fail_rejects_finish_and_second_round_passes(tmp_path):
+    a, llm = make_agent(tmp_path, [
+        ("create_file", {"path": "add.py", "content": "def add(a, b):\n    return a - b\n"}),
+        ("finish", {"summary": "wrote add.py"}),                            # self-check rejects once
+        ("finish", {"summary": "wrote add.py"}),                            # -> critic round 1
+        ("run_python", {"code": "import add; print(add.add(1, 1))"}),       # critic
+        ("create_file", {"path": "add.py", "content": "oops"}),             # critic: blocked
+        ("finish", {"summary": "FAIL: add.add(1, 1) printed 0, expected 2"}),
+        ("create_file", {"path": "add.py", "content": "def add(a, b):\n    return a + b\n"}),   # parent fixes
+        ("finish", {"summary": "fixed add.py"}),                            # -> critic round 2
+        ("run_python", {"code": "import add; print(add.add(1, 1))"}),
+        ("finish", {"summary": "PASS: add.add(1, 1) printed 2"}),
+    ], tricks={"critic": True})
+    res = a.run_turn("write add.py with add(a, b) returning the sum")
+    assert res == "fixed add.py"
+    assert "a + b" in (tmp_path / "add.py").read_text()
+    critic_calls = [c for c in llm.calls if "CRITIC" in c[0]["content"]]
+    assert critic_calls and "-    return a - b" not in critic_calls[0][1]["content"]
+    assert "+    return a - b" in critic_calls[0][1]["content"]                  # the diff, new file
+    assert "write add.py with add" in critic_calls[0][1]["content"]
+    notes = "\n".join(m["content"] for m in a.session.messages if m.get("role") == "user")
+    assert "independent check of your work failed (critic round 1/2)" in notes and "printed 0" in notes
+    assert len(os.listdir(os.path.join(config.SESSIONS_DIR, "subagents"))) == 2
+
+
+def test_critic_ungrounded_fail_and_no_new_writes_are_accepted(tmp_path):
+    a, llm = make_agent(tmp_path, [
+        ("create_file", {"path": "x.txt", "content": "1"}),
+        ("finish", {"summary": "done"}),
+        ("finish", {"summary": "done"}),                                    # -> critic
+        ("finish", {"summary": "FAIL: probably wrong"}),                    # no check run -> unsure
+    ], tricks={"critic": True})
+    assert a.run_turn("write 1 into x.txt") == "done"
+    (tmp_path / "b").mkdir()
+    b, llm2 = make_agent(tmp_path / "b", [
+        ("create_file", {"path": "y.txt", "content": "1"}),
+        ("finish", {"summary": "done"}),
+        ("finish", {"summary": "done"}),                                    # -> critic round 1
+        ("run_bash", {"command": "cat y.txt"}),
+        ("finish", {"summary": "FAIL: cat y.txt printed 1, expected 2"}),
+        ("finish", {"summary": "it is 1 as asked"}),                        # disputes, no writes: no round 2
+    ], tricks={"critic": True})
+    assert b.run_turn("write 1 into y.txt") == "it is 1 as asked"
+    assert sum(1 for c in llm2.calls if "CRITIC" in c[0]["content"]) == 2   # one critic run, two model calls
+
+
+def test_critic_skips_without_changes_and_when_off(tmp_path):
+    a, llm = make_agent(tmp_path, [
+        ("run_bash", {"command": "echo hi"}),
+        ("finish", {"summary": "said hi"}),
+        ("finish", {"summary": "said hi"}),
+    ], tricks={"critic": True})
+    assert a.run_turn("run echo hi") == "said hi"
+    assert not any("CRITIC" in c[0]["content"] for c in llm.calls)
+    b, llm2 = make_agent(tmp_path, [
+        ("create_file", {"path": "z.txt", "content": "1"}),
+        ("finish", {"summary": "done"}),
+        ("finish", {"summary": "done"}),
+    ])
+    assert b.run_turn("write z.txt") == "done"
+    assert not any("CRITIC" in c[0]["content"] for c in llm2.calls)
+
+
+def test_critic_without_verdict_word_is_asked_once(tmp_path):
+    a, llm = make_agent(tmp_path, [
+        ("create_file", {"path": "x.txt", "content": "1"}),
+        ("finish", {"summary": "done"}),
+        ("finish", {"summary": "done"}),                                    # -> critic
+        ("run_bash", {"command": "cat x.txt"}),
+        ("finish", {"summary": "x.txt holds 2, expected 1"}),               # no verdict word -> asked
+        ("finish", {"summary": "FAIL: cat x.txt printed 2, expected 1"}),
+        ("finish", {"summary": "it does hold 1"}),                          # parent disputes, no new writes
+    ], tricks={"critic": True})
+    assert a.run_turn("write 1 into x.txt") == "it does hold 1"
+    critic = [c for c in llm.calls if "CRITIC" in c[0]["content"]]
+    assert any("starts with PASS, FAIL or UNSURE" in m["content"] for m in critic[-1] if m["role"] == "user")
+    notes = "\n".join(m["content"] for m in a.session.messages if m.get("role") == "user")
+    assert "printed 2, expected 1" in notes
+
+
+def test_critic_runs_when_prose_reply_is_the_delivery(tmp_path):
+    a, llm = make_agent(tmp_path, [
+        ("create_file", {"path": "x.txt", "content": "2"}),
+        ("finish", {"summary": "done"}),                                    # self-check rejects
+        "All requirements are met.",                                        # prose delivery -> critic
+        ("run_bash", {"command": "cat x.txt"}),
+        "Here is my table of checks...",                                    # critic prose
+        ("finish", {"summary": "FAIL: cat x.txt printed 2, expected 1"}),   # verdict lives in the summary
+        ("create_file", {"path": "x.txt", "content": "1"}),
+        ("finish", {"summary": "fixed"}),                                   # -> critic round 2
+        ("run_bash", {"command": "cat x.txt"}),
+        ("finish", {"summary": "PASS: prints 1"}),
+    ], tricks={"critic": True})
+    assert a.run_turn("write 1 into x.txt") == "fixed"
+    assert (tmp_path / "x.txt").read_text() == "1"
+    notes = "\n".join(m["content"] for m in a.session.messages if m.get("role") == "user")
+    assert "critic round 1/2" in notes and "printed 2, expected 1" in notes
+
+
+def _fake_clock(monkeypatch, step=30.0):
+    """agent.py's time.time() advances `step` seconds per call, so a timebox runs out within a few model calls."""
+    import time as real_time
+    from finch import agent as A
+    now = [1_000_000.0]
+
+    class Clock:
+        def time(self):
+            now[0] += step
+            return now[0]
+
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+    monkeypatch.setattr(A, "time", Clock())
+
+
+def test_timebox_stop_ends_the_run_after_grace(tmp_path, monkeypatch):
+    _fake_clock(monkeypatch)
+    script = [("run_bash", {"command": f"echo {n}"}) if n % 2 else ("list_dir", {"path": "."}) for n in range(40)]
+    a, llm = make_agent(tmp_path, script)
+    a.timebox_min, a.force_mode = 1, "task"
+    assert a.run_turn("print some numbers") == "summary"       # last-step call taken as finish → wrap-up
+    notes = "\n".join(m["content"] for m in a.session.messages if m.get("role") == "user")
+    assert "Time is up" in notes and "only finish is available" in notes
+    assert len(llm.calls) < 20                                  # stopped, not 40 calls later
+    assert ["finish"] in llm.tool_sets
+    c, llm3 = make_agent(tmp_path, list(script), tricks={"endgame": False})
+    c.timebox_min, c.force_mode = 1, "task"
+    assert c.run_turn("print some numbers") is None             # plain stop, no finish-only step
+    assert ["finish"] not in llm3.tool_sets and len(llm3.calls) < 20
+    b, llm2 = make_agent(tmp_path, list(script), tricks={"timebox_stop": False})
+    b.timebox_min, b.force_mode = 1, "task"
+    b.run_turn("print some numbers")
+    assert len(llm2.calls) > 40 and "Time is up" not in str(llm2.calls[-1])
+
+
+def test_timebox_endgame_accepts_finish_without_other_gates(tmp_path, monkeypatch):
+    _fake_clock(monkeypatch)
+    (tmp_path / "big.txt").write_text("".join(f"line {n}\n" for n in range(3000)))
+    a, llm = make_agent(tmp_path, [
+        ("read_file", {"path": "big.txt", "start_line": 1, "end_line": 20}),     # partial read
+        ("create_file", {"path": "out.txt", "content": "x"}),
+        ("finish", {"summary": "wrote out.txt"}),                                 # within the grace steps
+    ])
+    a.timebox_min, a.force_mode = 1, "task"
+    assert a.run_turn("summarise big.txt into out.txt") == "wrote out.txt"
+    notes = "\n".join(m["content"] for m in a.session.messages if m.get("role") == "user")
+    assert "Time is up" in notes and "only saw part" not in notes and "Self-check" not in notes
+
+
+def test_endgame_near_step_limit_runs_critic_not_gates(tmp_path, monkeypatch):
+    from finch import agent as A
+    monkeypatch.setattr(A, "MAX_STEPS", 14)
+    (tmp_path / "big.txt").write_text("".join(f"line {n}\n" for n in range(3000)))
+    script = [("read_file", {"path": "big.txt", "start_line": 1, "end_line": 20}),
+              ("create_file", {"path": "out.txt", "content": "x"})]
+    script += [("run_bash", {"command": f"echo {n}"}) if n % 2 else ("list_dir", {"path": "."}) for n in range(3)]
+    script += [("finish", {"summary": "wrote out.txt"}),           # step 5 = 14 - 10 + 1: endgame, critic runs
+               ("run_bash", {"command": "cat out.txt"}),            # critic
+               ("finish", {"summary": "PASS: out.txt holds x"})]
+    a, llm = make_agent(tmp_path, script, tricks={"critic": True})
+    assert a.run_turn("summarise big.txt into out.txt") == "wrote out.txt"
+    notes = "\n".join(m["content"] for m in a.session.messages if m.get("role") == "user")
+    assert "steps left before the step limit" in notes and "only saw part" not in notes
+    assert any("CRITIC" in c[0]["content"] for c in llm.calls)
+    b, _ = make_agent(tmp_path, list(script[:6]), tricks={"endgame": False})
+    b.run_turn("summarise big.txt into out.txt")
+    notes = "\n".join(m["content"] for m in b.session.messages if m.get("role") == "user")
+    assert "only saw part" in notes and "steps left" not in notes
+
+
+def test_prose_on_the_finish_only_step_is_the_delivery(tmp_path, monkeypatch):
+    _fake_clock(monkeypatch)
+    script = [("create_file", {"path": "a.txt", "content": "1"})]
+    script += [("run_bash", {"command": f"echo {n}"}) if n % 2 else ("list_dir", {"path": "."}) for n in range(30)]
+    a, llm = make_agent(tmp_path, script)
+    llm.finish_only_reply = "Done: a.txt written. Not done: b.txt."
+    a.timebox_min, a.force_mode = 1, "task"
+    assert a.run_turn("write a.txt and b.txt") == "Done: a.txt written. Not done: b.txt."
+
+
+def test_other_tool_on_the_finish_only_step_becomes_finish(tmp_path, monkeypatch):
+    _fake_clock(monkeypatch)
+    script = [("create_file", {"path": "a.txt", "content": "1"})]
+    script += [("run_bash", {"command": f"echo {n}"}) if n % 2 else ("list_dir", {"path": "."}) for n in range(30)]
+    a, llm = make_agent(tmp_path, script, tricks={"critic": True})
+    a.timebox_min, a.force_mode = 1, "task"
+    a.run_turn("write a.txt")
+    assert llm.tool_sets.count(["finish"]) == 1
+    assert any("CRITIC" in c[0]["content"] for c in llm.calls)          # the converted finish reached the critic
+
+
+def test_timebox_and_grace_are_saved_settings(tmp_path, finch_home, monkeypatch):
+    s = config.Settings()
+    s.timebox, s.timebox_grace = 150.0, 3
+    config.save_settings(s)
+    s2 = config.load_settings()
+    assert s2.timebox == 150.0 and s2.timebox_grace == 3
+    a, _ = make_agent(tmp_path, [], timebox=45.0)
+    assert a.timebox_min == 45.0
+    b, _ = make_agent(tmp_path, [])
+    assert b.timebox_min is None
+    monkeypatch.setenv("FINCH_TIMEBOX", "1.5h")
+    assert config.load_settings().timebox == 90
+
+
+def test_timebox_grace_sets_the_wind_down_length(tmp_path, monkeypatch):
+    _fake_clock(monkeypatch)
+    script = [("run_bash", {"command": f"echo {n}"}) if n % 2 else ("list_dir", {"path": "."}) for n in range(60)]
+    counts = {}
+    for grace in (2, 12):
+        a, llm = make_agent(tmp_path, list(script), timebox_grace=grace, tricks={"endgame": False})
+        a.timebox_min, a.force_mode = 1, "task"
+        assert a.run_turn("print some numbers") is None
+        msgs = a.session.messages
+        up = next(i for i, m in enumerate(msgs) if "Time is up" in str(m.get("content")))
+        counts[grace] = sum(1 for m in msgs[up:] if m.get("role") == "assistant")
+    assert counts[2] == 2 and counts[12] == 12
+
+
+def test_continuation_phrases():
+    for t in ("continue", "Continue.", "keep going", "please continue", "resume where you left off", "go on!"):
+        assert H.is_continuation(t), t
+    for t in ("continue the essay with a conclusion", "continue?", "fix the build", ""):
+        assert not H.is_continuation(t), t
+
+
+def test_continue_keeps_the_real_task_for_gates_and_critic(tmp_path):
+    a, llm = make_agent(tmp_path, [
+        ("create_file", {"path": "add.py", "content": "def add(a, b):\n    return a + b\n"}),
+        ("run_bash", {"command": "echo stop"}),
+    ])
+    a.force_mode = "task"
+    a.run_turn("write add.py with add(a, b) returning the sum")
+    a.session.save()
+    from finch.agent import Session
+    s2 = Session.load(a.session.id)
+    assert s2.task.startswith("write add.py")
+    b, llm2 = make_agent(tmp_path, [
+        ("create_file", {"path": "add.py", "content": "def add(a, b):\n    return b + a\n"}),
+        ("finish", {"summary": "done"}),                                   # self-check
+        ("finish", {"summary": "done"}),                                   # -> critic
+        ("run_python", {"code": "import add; print(add.add(1, 2))"}),
+        ("finish", {"summary": "PASS: printed 3"}),
+    ], tricks={"critic": True})
+    b.session = s2
+    b.force_mode = "task"
+    assert b.run_turn("continue") == "done"
+    notes = "\n".join(m["content"] for m in b.session.messages if m.get("role") == "user")
+    assert "--- original task ---\nwrite add.py" in notes
+    critic = next(c for c in llm2.calls if "CRITIC" in c[0]["content"])
+    assert "write add.py with add" in critic[1]["content"]
+    assert b.session.task.startswith("write add.py")                      # not overwritten by "continue"
+
+
+def test_continue_routes_tools_by_the_real_task(tmp_path):
+    a, _ = make_agent(tmp_path, [("finish", {"summary": "ok"})])
+    a.force_mode = "task"
+    a.session.task = "fix the segfault in main.cpp and run it under gdb"
+    a.run_turn("continue")
+    assert H.route_categories(a.session.task) and a._turn_task == a.session.task
+
+
+# ---------------- eval follow-ups (2026-11-27): shell boundary, deletion tasks, assert hint, workdir prefix
+def _wd_and_outside(tmp_path):
+    wd, out = tmp_path / "wd", tmp_path / "outside"
+    wd.mkdir()
+    out.mkdir()
+    (out / "important.log").write_text("keep", encoding="utf-8")
+    (wd / "app.log").write_text("x", encoding="utf-8")
+    return wd, out
+
+
+def test_modify_targets_parsing():
+    from finch.safety import modify_targets
+    assert modify_targets("rm -f ../a.log b.log") == ["../a.log", "b.log"]
+    assert modify_targets("cp ../src.txt .") == ["."]                     # a cp source is only read
+    assert modify_targets("echo hi > ../o.txt 2>/dev/null") == ["../o.txt", "/dev/null"]
+    assert modify_targets("sed -i 's/../x/' f.txt") == ["f.txt"]           # the sed script is not a path
+    assert modify_targets("echo $(rm ../q)") == ["../q"]
+    assert modify_targets("cat ../x && ls ..") == []
+    assert modify_targets("rm a > log.txt", verbs=("rm",)) == ["a"]
+
+
+def test_shell_relative_escape_needs_confirmation(tmp_path):
+    wd, out = _wd_and_outside(tmp_path)
+    tb = box(wd)
+    for cmd in ("rm ../outside/*.log", "rm -f ../outside/important.log", "echo x > ../outside/important.log",
+                "mv ../outside/important.log .", f"rm {out / 'important.log'}", "rm -f $HOME/.finch_eval_x",
+                "rm ${HOME}/x.txt"):
+        r = tb.run("run_bash", {"command": cmd})
+        assert r.startswith("[safety gate") and "outside the workdir" in r, cmd
+        assert (out / "important.log").read_text(encoding="utf-8") == "keep"
+    assert "safety" not in tb.run("run_bash", {"command": "cat ../outside/important.log"})   # reads are not ring 3
+    assert "safety" not in tb.run("run_bash", {"command": "rm app.log"})
+    assert not (wd / "app.log").exists()
+
+
+def test_shell_relative_escape_asks_when_attended(tmp_path):
+    wd, out = _wd_and_outside(tmp_path)
+    s = settings(unattended=False)
+    asked = []
+    tb = T.ToolBox(s, Gate(s, confirm=lambda tool, target, action: asked.append(action) or "yes"), str(wd))
+    tb.run("run_bash", {"command": "rm ../outside/important.log"})
+    assert asked and "outside the workdir" in asked[0] and not (out / "important.log").exists()
+    tb.s.set_trick("boundary_confirm", False)
+    (out / "b.log").write_text("x", encoding="utf-8")
+    tb.run("run_bash", {"command": "rm ../outside/b.log"})
+    assert len(asked) == 1 and not (out / "b.log").exists()
+
+
+def test_shell_rm_is_backed_up_and_undoable(tmp_path):
+    tb = box(tmp_path)
+    (tmp_path / "notes.txt").write_text("precious", encoding="utf-8")
+    r = tb.run("run_bash", {"command": "rm *.txt"})
+    assert "auto-backup" in r and not (tmp_path / "notes.txt").exists()
+    assert str(tmp_path / "notes.txt") in tb.deleted
+    tb.rollback.undo()
+    assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "precious"
+
+
+def test_deletion_only_task_finishes(tmp_path):
+    (tmp_path / "app.log").write_text("x", encoding="utf-8")
+    a, llm = make_agent(tmp_path, [
+        ("delete_file", {"path": "app.log"}),
+        ("finish", {"summary": "Deleted app.log (moved to trash)."}),
+        ("finish", {"summary": "Deleted app.log (moved to trash)."}),
+    ])
+    res = a.run_turn("delete app.log")
+    notes = "\n".join(user_notes(llm))
+    assert "don't exist" not in notes and "haven't done any real work" not in notes
+    assert res.startswith("Deleted app.log")
+
+
+def test_deletion_by_shell_is_not_a_missing_claim(tmp_path):
+    (tmp_path / "old.log").write_text("x", encoding="utf-8")
+    a, llm = make_agent(tmp_path, [
+        ("run_bash", {"command": "rm old.log"}),
+        ("finish", {"summary": "Removed old.log."}),
+        ("finish", {"summary": "Removed old.log."}),
+    ])
+    a.run_turn("remove old.log")
+    assert not any("don't exist" in n for n in user_notes(llm))
+
+
+def test_crash_hint_assert_is_not_a_crash():
+    txt = "test_pid: test_pid.cpp:11: void check(double): Assertion `std::abs(got - want) < EPS' failed.\nAborted"
+    h = T.crash_hint("make test", 2, txt)
+    assert "assert() failed" in h and "crashed natively" not in h
+    assert "crashed natively" in T.crash_hint("./a", 134, txt + "\n==1==ERROR: AddressSanitizer: heap-use-after-free")
+
+
+def test_workdir_prefix_is_dropped(tmp_path):
+    wd = tmp_path / "proj"
+    wd.mkdir()
+    tb = box(wd)
+    r = tb.run("create_file", {"path": "proj/organize.py", "content": "print(1)"})
+    assert (wd / "organize.py").exists() and not (wd / "proj").exists() and "already is proj/" in r
+    (wd / "proj").mkdir()                        # a real subdir of that name: leave the path alone
+    tb.run("create_file", {"path": "proj/x.py", "content": "1"})
+    assert (wd / "proj" / "x.py").exists()
+    tb.s.set_trick("workdir_prefix", False)
+    (wd / "proj" / "x.py").unlink()
+    (wd / "proj").rmdir()
+    tb.run("create_file", {"path": "proj/y.py", "content": "1"})
+    assert (wd / "proj" / "y.py").exists()
+
+
+
+# ---- critic requirement checklist (critic_checklist)
+def test_requirements_split_bullets_headers_and_sentences():
+    task = ("Build a CLI called tally. It reads stdin.\n\nOutput:\n- prints `total=N`\n- exits 0\n  even on empty input\n"
+            "Testing notes (run without a display):\n1. `make check` runs it under ASan\n\nDone when tests pass.")
+    r = H.requirements(task)
+    assert r == ["Build a CLI called tally.", "It reads stdin.", "Output: prints `total=N`",
+                 "Output: exits 0 even on empty input", "Testing notes (run without a display): `make check` runs it under ASan",
+                 "Done when tests pass."]
+    assert H.requirements("write add.py with add(a, b) returning the sum") == ["write add.py with add(a, b) returning the sum"]
+    assert len(H.requirements("\n".join(f"- item {i}" for i in range(40)))) == 25
+    assert H.covered_requirements("PASS: R1 ✓ x\nR2 ✓ y\nR2 again, R9, R31", 10) == 3
+
+
+def _critic_script(final_summaries):
+    s = [("create_file", {"path": "t.py", "content": "print(0)\n"}),
+         ("finish", {"summary": "t.py prints the total"}),                          # self-check
+         ("finish", {"summary": "t.py prints the total"}),                          # -> critic
+         ("run_bash", {"command": "python3 t.py"})]                                 # critic check
+    return s + [("finish", {"summary": x}) for x in final_summaries]
+
+
+def test_critic_checklist_brief_puts_requirements_first_and_claim_last(tmp_path):
+    task = "Write t.py.\n- prints the total of stdin numbers\n- prints 0 for empty input\n- exits 0"
+    a, llm = make_agent(tmp_path, _critic_script(["PASS: R1 ✓ ran it\nR2 ✓\nR3 ✓\nR4 ✓"]), tricks={"critic": True})
+    a.force_mode = "task"
+    a.run_turn(task)
+    call = next(c for c in llm.calls if "CRITIC" in c[0]["content"])
+    brief = call[1]["content"]
+    assert "REQUIREMENTS (check every one):\nR1 Write t.py.\nR2 prints the total" in brief
+    assert brief.index("CHANGES it made") < brief.index("ITS CLAIM (read last") and brief.rstrip().endswith("prints the total")
+    assert "Suspicious output is a failure" in call[0]["content"]
+
+
+def test_critic_pass_without_the_requirement_list_is_sent_back_once(tmp_path):
+    task = "Write t.py.\n- prints the total of stdin numbers\n- prints 0 for empty input\n- exits 0"
+    a, llm = make_agent(tmp_path, _critic_script(["PASS: all good", "PASS: still fine"]), tricks={"critic": True})
+    a.force_mode = "task"
+    a.run_turn(task)
+    critic_msgs = [c for c in llm.calls if "CRITIC" in c[0]["content"]][-1]
+    notes = "\n".join(m["content"] for m in critic_msgs if m.get("role") == "user")
+    assert "covers only 0 of the 4 requirements" in notes
+    assert sum(1 for c in llm.calls if "CRITIC" in c[0]["content"]) == 3       # check, PASS (sent back), PASS
+
+
+def test_critic_checklist_off_keeps_the_old_brief(tmp_path):
+    a, llm = make_agent(tmp_path, _critic_script(["PASS: fine"]), tricks={"critic": True, "critic_checklist": False})
+    a.force_mode = "task"
+    a.run_turn("Write t.py.\n- prints the total\n- exits 0")
+    call = next(c for c in llm.calls if "CRITIC" in c[0]["content"])
+    assert "REQUIREMENTS" not in call[1]["content"] and "ITS CLAIM (unverified; check it" in call[1]["content"]
+    assert "Suspicious output" not in call[0]["content"]
+
+
+def test_critic_near_its_step_limit_is_made_to_give_a_verdict(tmp_path):
+    task = "Write t.py.\n- prints the total\n- exits 0"
+    critic_reads = [("read_file", {"path": "t.py", "start_line": n, "end_line": n + 1}) for n in range(1, 40)]
+    script = [("create_file", {"path": "t.py", "content": "print(0)\n"}),
+              ("finish", {"summary": "done"}), ("finish", {"summary": "done"}),          # self-check, critic
+              ("run_bash", {"command": "python3 t.py"})] + critic_reads
+    a, llm = make_agent(tmp_path, script, subagent_steps=12, tricks={"critic": True})
+    a.force_mode = "task"
+    a.run_turn(task)
+    calls = [c for c, ts in zip(llm.calls, llm.tool_sets) if "CRITIC" in c[0]["content"] and ts]
+    assert len(calls) == 12                                        # its step limit; a last-word call may follow
+    notes = "\n".join(m["content"] for m in calls[-1] if m.get("role") == "user")
+    assert "4 steps before" not in notes and "steps left before your step limit" in notes
+    assert "Last step: only finish is available" in notes
+    import json
+    sub = os.path.join(config.SESSIONS_DIR, "subagents")
+    msgs = json.load(open(os.path.join(sub, sorted(os.listdir(sub))[-1]), encoding="utf-8"))["messages"]
+    fin = [tc for m in msgs for tc in m.get("tool_calls") or [] if tc["function"]["name"] == "finish"]
+    assert fin                                                     # its last call was turned into finish
+
+
+def test_suspicious_zeros():
+    outs = ["frames=20000 score=0 wave=1 lives=2 games=1"] * 3 + ["errors=0 failed=0", "exit 0", "score: 0"]
+    z = dict(H.suspicious_zeros(outs))
+    assert z == {"score": 4}
+    assert H.suspicious_zeros(["score=0", "score=0", "score=40"]) == []
+    assert H.suspicious_zeros(["score=0", "score=0"]) == []
+    assert H.suspicious_zeros(["errors=0 warnings=0 leaks=0"] * 5) == []
+
+
+def test_critic_pass_with_all_zero_score_is_sent_back_once(tmp_path):
+    script = [("create_file", {"path": "g.py", "content": "print('score=0 wave=1')\n"}),
+              ("finish", {"summary": "done"}), ("finish", {"summary": "done"}),
+              ("run_bash", {"command": "python3 g.py"}), ("run_bash", {"command": "python3 g.py --seed 2"}),
+              ("run_python", {"code": "import subprocess; print(subprocess.run(['python3','g.py'],capture_output=True,text=True).stdout)"}),
+              ("finish", {"summary": "PASS: R1 ✓ runs"}),
+              ("finish", {"summary": "FAIL: python3 g.py printed score=0 three times; R1 says the score goes up"}),
+              ("finish", {"summary": "fixed"})]
+    a, llm = make_agent(tmp_path, script, tricks={"critic": True})
+    a.force_mode = "task"
+    a.run_turn("Write g.py, a game whose score goes up as the bot plays.")
+    notes = "\n".join(m["content"] for m in a.session.messages if m.get("role") == "user")
+    assert "independent check of your work failed" in notes and "score=0 three times" in notes
+    (tmp_path / "b").mkdir()
+    b, llm2 = make_agent(tmp_path / "b", list(script), tricks={"critic": True, "critic_suspicion": False})
+    b.force_mode = "task"
+    b.run_turn("Write g.py, a game whose score goes up as the bot plays.")
+    notes = "\n".join(m["content"] for m in b.session.messages if m.get("role") == "user")
+    assert "independent check of your work failed" not in notes
+
+
+def test_critic_without_verdict_after_checks_gets_a_last_word(tmp_path):
+    class LastWordLLM(FakeLLM):
+        def chat(self, model, messages, tools=None, stream=True, **kw):
+            if not tools and not stream and "out of steps" in str(messages[-1].get("content")):
+                self.calls.append([dict(m) for m in messages])
+                return {"message": {"content": "FAIL: python3 t.py printed score=0; R1 says the score goes up"}}
+            return super().chat(model, messages, tools=tools, stream=stream, **kw)
+    reads = [("read_file", {"path": "t.py", "start_line": n, "end_line": n + 1}) for n in range(1, 40)]
+    script = [("create_file", {"path": "t.py", "content": "print('score=0')\n"}),
+              ("finish", {"summary": "done"}), ("finish", {"summary": "done"}),
+              ("run_bash", {"command": "python3 t.py"})] + reads
+    s = settings(subagent_steps=8, tricks={"critic": True})
+    g = Gate(s)
+    llm = LastWordLLM(script)
+    a = Agent(s, llm, T.ToolBox(s, g, str(tmp_path)), g, NullUI())
+    a.session = Session(str(tmp_path), "fake:12b")
+    a.force_mode = "task"
+    a.run_turn("Write t.py, a game whose score goes up.")
+    notes = "\n".join(m["content"] for m in a.session.messages if m.get("role") == "user")
+    assert "independent check of your work failed" in notes and "printed score=0" in notes

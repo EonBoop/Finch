@@ -79,6 +79,8 @@ CATEGORY_TOOLS = {
     "memory": ["memory_store", "memory_recall"],
     "mcp": ["mcp_call"],
     "agent": ["spawn_agent"],
+    "diagram": ["run_python"],
+    "debug": ["run_bash", "debug"],
 }
 CAT_KEYWORDS = {
     "code": ("code", "program", "script", "run", "bash", "python", "compile", "function", "module", "fix",
@@ -93,6 +95,9 @@ CAT_KEYWORDS = {
     "memory": ("remember", "recall", "memory", "last time", "previously", "earlier session"),
     "mcp": ("mcp", "external tool", "plugin", "database"),
     "agent": ("subagent", "sub-agent", "sub agent", "delegate", "spawn"),
+    "diagram": ("diagram", "mermaid", "uml"),
+    "debug": ("debug", "gdb", "lldb", "pdb", "segfault", "segmentation fault", "crash", "core dump",
+              "breakpoint", "backtrace", "stack trace", "traceback", "c++", "cpp", ".cc", "valgrind"),
 }
 
 
@@ -100,6 +105,8 @@ def route_categories(text):
     """Task text -> tool categories. When unsure, load a broad default (more is safer)."""
     low = (text or "").lower()
     cats = {c for c, kws in CAT_KEYWORDS.items() if any(k in low for k in kws)}
+    if "code" not in cats:
+        cats.discard("diagram")       # only diagrams of code (preloads code_diagrams), not of a network or a process
     if "code" in cats:
         cats.add("file")
     if not cats - {"agent"}:          # "use a subagent to …" still needs the tools to do the work
@@ -499,3 +506,100 @@ def estimate_messages(messages, tools=None):
     for t in tools or []:
         total += estimate_tokens(json.dumps(t))
     return total
+
+
+_VERDICT_RE = re.compile(r"\b(PASS|FAIL|UNSURE)\b")
+_VERDICT_LOOSE_RE = re.compile(r"verdict\W{0,3}(pass|fail|unsure)\b", re.I)
+
+
+def has_verdict_word(text):
+    head = str(text or "").strip()[:120]
+    return bool(_VERDICT_RE.search(head) or _VERDICT_LOOSE_RE.search(head))
+
+
+def critic_verdict(summary, checks):
+    """pass | fail | unsure from a critic's finish summary. The verdict word has to lead (first 120 chars).
+    A FAIL only counts when the critic actually ran a check: an opinion without output isn't evidence."""
+    head = str(summary or "").strip()[:120]
+    m = _VERDICT_RE.search(head) or _VERDICT_LOOSE_RE.search(head)
+    v = m.group(1).lower() if m else "unsure"
+    if v == "fail" and not checks:
+        return "unsure"
+    return v
+
+
+
+_CONT_RE = re.compile(r"^\s*(please\s+)?(continue|go on|keep going|carry on|resume|proceed|keep at it)"
+                      r"(\s+(please|the task|where you left off|from where you stopped))?\s*[.!]*\s*$", re.I)
+
+
+def is_continuation(text):
+    """'continue' / 'keep going' / 'resume where you left off': a bare request to carry on the last task."""
+    return bool(_CONT_RE.match(str(text or "")))
+
+
+_REQ_BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)]|[a-z][.)])\s+(.*\S)")
+_REQ_COVER_RE = re.compile(r"\bR(\d{1,2})\b")
+
+
+def requirements(task, cap=25):
+    """Split a task into numbered requirements for the critic: its bullet items (a header line ending in ':'
+    is prefixed to the bullets under it), else its sentences. Short tasks give one item."""
+    lines = str(task or "").splitlines()
+    items, cur, header = [], None, ""
+    for ln in lines:
+        m = _REQ_BULLET_RE.match(ln)
+        if m:
+            if cur:
+                items.append(cur)
+            cur = (header + ": " if header else "") + m.group(1).strip()
+        elif ln.strip().endswith(":"):
+            if cur:
+                items.append(cur)
+            h = ln.strip().rstrip(":")
+            cur, header = None, (h if len(h) <= 40 else re.split(r"\s*[(,;]", h, maxsplit=1)[0][:40])
+        elif cur and ln.strip() and ln[:1].isspace():
+            cur += " " + ln.strip()               # wrapped continuation of a bullet
+        else:
+            if cur:
+                items.append(cur)
+            cur = None
+            if ln.strip():
+                header = ""
+                items.extend(s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z`'\"])", ln.strip()) if len(s.strip()) > 3)
+    if cur:
+        items.append(cur)
+    seen, out = set(), []
+    for it in items:
+        it = re.sub(r"\s+", " ", it)[:600]
+        if it.lower() not in seen:
+            seen.add(it.lower())
+            out.append(it)
+    return out[:cap]
+
+
+def covered_requirements(summary, n):
+    """How many of R1..Rn a critic's summary mentions."""
+    return len({int(x) for x in _REQ_COVER_RE.findall(str(summary or "")) if 1 <= int(x) <= n})
+
+
+_METRIC_RE = re.compile(r"\b([A-Za-z_][A-Za-z_ ]{0,20}?)\s*[=:]\s*(-?\d+(?:\.\d+)?)\b")
+_BENIGN_ZERO = re.compile(r"err|fail|warn|leak|crash|exit|status|\brc\b|code|skip|miss|drop|timeout|violation|"
+                          r"invalid|bad|broken|lost|regress|leftover|unused|line|col|offset|index|id$|seed|ms$|"
+                          r"sec|time|^t$", re.I)
+
+
+def suspicious_zeros(outputs, min_seen=3):
+    """Metrics printed as name=0 in every one of >= min_seen check outputs ("score=0" eleven times), where zero
+    isn't the good value (errors=0, failed=0, exit 0 are fine). Returns [(name, times_seen)]."""
+    seen = {}
+    for out in outputs:
+        found = {}
+        for name, val in _METRIC_RE.findall(str(out or "")):
+            name = name.strip().lower()
+            if name and not _BENIGN_ZERO.search(name):
+                found.setdefault(name, set()).add(float(val))
+        for name, vals in found.items():
+            n, allzero = seen.get(name, (0, True))
+            seen[name] = (n + 1, allzero and vals == {0.0})
+    return [(k, n) for k, (n, z) in seen.items() if z and n >= min_seen]

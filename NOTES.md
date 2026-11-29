@@ -707,3 +707,446 @@ claimed paths used to be mangled by `strip("./")`; now they're checked directly 
 Tests: 221. Live (qwen3.6, headless so any prompt = refusal): `cd <abs wd>/build && … && cp … <abs wd>/build/x`,
 summary naming `build/greet.txt` and `greet2.txt`. No gate refusal, no claim rejection, only the usual self-check.
 
+
+## Follow-up: code_diagrams skill
+
+Goal: a built-in skill that diagrams a codebase. Output is Mermaid in a markdown file (renders on GitHub, no new
+dependency). Tested on a scratch copy of Finch's own source and a copy of the stdlib `email` package (29 modules,
+128 classes, no README), qwen3.6:35b-a3b-q4_K_M, headless, outputs checked with the real Mermaid parser
+(mermaid 11 under jsdom, in a scratch dir, not part of the repo).
+
+How it got here, one run each (so times are indicative):
+- Without the skill (Finch copy, "Make diagrams of how this codebase is structured"): loaded `explore_codebase`, read
+  all 18 files, 93 min. The diagrams parsed but were hand-drawn.
+- Skill v1 (a script that printed the import graph, model writes the file): loaded the right skill only after its
+  description said "structure or architecture". 20 min. The model retyped the printed graph and corrupted ids
+  (`m_finance_` for `m_finch_`), and **4 of 10 classes in its hand-written class diagram didn't exist**.
+- v2: the script writes the whole file (module map from imports, class diagram from the AST/regex: inheritance and
+  "uses"), with TODO captions the model fills in. 19 min: both TODOs were the same text, so `edit_file` was ambiguous
+  and the model mangled the file; and the partial-read finish gate fired on the README it was told to read 60 lines
+  of, which sent it off reading every source file.
+- v3: distinct TODO lines; the script prints the README start itself (no partial read). Finch copy: **140 s**,
+  run script → 2 edits → read → finish.
+- On `email` with "Draw architecture diagrams for this code", the model loaded the skill and then ignored it twice
+  (43 min, 8 of 16 Mermaid blocks broken, invented class names; then 83 min of ASCII art, no Mermaid). Wording
+  ("your NEXT call is run_python") didn't help. Fix: **preload**. New routing category `diagram` (keywords
+  diagram/mermaid/uml, only together with the code category so "a diagram of my network" doesn't count, tools:
+  run_python); the skill says `preload: diagram`, so its steps arrive in the task message like `delegate`'s.
+  Then: `email` 217 s / 269 s, Finch 158 s, every block parses, Mermaid identical to the script's output.
+- The script caps the class diagram at the 30 most connected classes and says so in the file (`email`: 30 of 128).
+- Import resolution: the first version matched modules by last name segment, so in `email` `message` and
+  `mime.message` collided. Now relative imports are resolved against the importing package, names match exactly
+  (with or without the root package name, so ROOT "." and ROOT "email" give the same graph), and
+  `from pkg import mod` points at `mod`, falling back to the package only when no imported name is a module.
+
+Rule change: `test_builtin_skills_stay_small` now counts the 1000 characters without fenced code blocks. A script the
+model runs as is isn't a checklist step, and copying it whole is the point (retyping is what broke v1).
+
+Tests: 223. `test_code_diagrams_skill_script_writes_import_and_class_diagrams` runs the script embedded in the skill
+through `run_python` on a Python + JS/TS tree (edges, inheritance, the per-class JS scope, no empty `classDiagram`,
+the 30-class cap, the `message` / `mime.message` collision, both ROOT forms). `test_skill_preload_puts_code_diagrams_into_diagram_tasks`
+and two `route_categories` asserts cover the preload.
+
+## Follow-up: debug tool (gdb / lldb / pdb) and built-in programmer profiles
+
+What was built:
+- `debug` tool (advanced, switchable, alias `gdb`/`lldb`/`pdb`): **one-shot batch**, not a persistent session. Small
+  models lose track of interactive state, so each call is a whole run: target, args, stdin, breakpoints (`file:line`,
+  function, `... if cond`), and commands to run at every stop. The script is **unrolled**: per stop
+  `bt` + `info locals` + the user commands + `continue`, repeated up to 5 stops, and whatever runs after the program
+  exits is cut from the transcript. The result starts with `[debugger: gdb|lldb|pdb · target]`, ends with a
+  breakpoint report (hit / pending), and is capped at 7000 chars. A `.cpp` target returns a "build with -g -O0" hint.
+- Native: gdb first, lldb as fallback. The model speaks gdb; `debugger.to_lldb` translates (`info locals` → `frame
+  variable`, `bt` → `bt 10`, `until` → `thread until`, ...). lldb workarounds, all paid for: lldb 21 aborts with
+  "CachedFileStream was not committed" after ~44 s unless debuginfod is off (`DEBUGINFOD_URLS=""` plus two
+  `settings set`); `--batch -o` stops at the first failing command, so commands go through
+  `command source -e false -c false <file>`; post-exit `error:` spam is filtered; hits are only counted after
+  `Process N stopped`. gdb stderr arrived after stdout, so `_run_proc(merge=True)` merges them.
+- Python: `debug_driver.py`, a `pdb.Pdb` subclass copied to a temp file and run with the **project's** interpreter
+  (stdlib only, 3.8+). Fresh `__main__` module, function breakpoints resolved by an AST scan (`Class.method`),
+  breakpoints moved off blank/comment lines, its own hit counter (bdb loses counts on `clear_all_breaks`), internal
+  frames (bdb/runpy/driver) trimmed, root paths stripped, `-m module` and stdin supported, post-mortem on an uncaught
+  exception.
+- Trick `debug_hint` (Output repair): when `run_bash` dies with a native crash (rc 139/134/-11, "Segmentation fault",
+  "core dumped", ASan, ...) and the debug tool is on, the output ends with a one-line `debug(...)` suggestion.
+- Routing category `debug` (segfault, crash, gdb, traceback, c++, ...) offers `run_bash` + `debug`; skill
+  `debugging` (`preload: debug`, `requires: debug`) and `cpp_project`.
+- **Built-in profiles** `cpp-programmer` and `python-programmer` (`finch/builtin_profiles/*.json`) with souls of the same
+  name. A built-in uses merge keys `tools_on` / `skills_on` / `skills_hide` / `tricks_on`, so loading it turns things
+  on without wiping the user's other toggles. A saved profile of the same name shadows the built-in; built-ins can't
+  be deleted (Settings → Profiles offers Load and "Save under this name").
+
+Verification: 235 tests (gdb and lldb native tests parametrized, skipped without g++); native Windows subset 22 passed,
+2 skipped; pty walkthrough of `/profile list`, `/profile cpp-programmer` and the Profiles tab; live qwen3.6 run on a
+C++ crash task used Debug and passed.
+
+### A/B: does access to `debug` raise completion?
+Method: Finch headless (qwen3.6:35b-a3b-q4_K_M, default tricks) per task with `tools_off: ["debug"]` vs on, order
+alternated per rep, graded by a hidden checker script. **Leak found and fixed:** the first workdirs were named
+`runs/cpp_crlf-on-1/work`, and the model sees its workdir, so it was told the bug ("crlf") and the condition. Those
+results were thrown away; workdirs are now `w/<uuid8>/project`.
+
+| Set | Tasks | Debug on | Debug off | Runs that called debug |
+|---|---|---|---|---|
+| basic (3 reps) | cpp_crlf, cpp_rev, cpp_shadow, py_batch, py_bom, py_gen | 18/18, mean 139 s | 18/18, mean 131 s | 4 of 18 (C++ crash tasks only) |
+| hard (3 reps) | cpp_bucket (negative modulo → heap corruption), cpp_overflow (strcpy into `char[8]`, ASan-checked), py_cache (mutated lru_cache result) | 8/9, mean 215 s | 8/9, mean 201 s | 1 of 9 |
+
+Result: **no measurable effect on completion** on this model. It solves these bugs by reading code and adding prints,
+and rarely picks the debugger even when it's offered (the one failure per condition was cpp_bucket rep 3 in both).
+Time differences are within run-to-run noise (cpp_bucket off: 333 s, 667 s, 239 s). `debug_hint` was on (tricks default on) in
+every "on" run, so the nudge alone didn't change that; the headless log doesn't keep full tool output, so how often the
+hint actually fired wasn't measured. The tool is cheap to keep. If it is to matter, the likely places are tasks where
+print-debugging is expensive (no source change allowed, long runs, third-party code) or a stronger nudge (preloading
+the debugging skill on crash output, not only on crash keywords in the task).
+
+Not done: persistent debug sessions; the test guard is still Python-only (no ctest / make test detection).
+
+## Follow-up: multi-agent orchestration research, and the critic trick
+
+2026-11-24. Question: which multi-agent orchestration patterns work for local agents doing autonomous software
+development? This extends the research under "Follow-up: delegate skill" (Anthropic, Cognition, MAST, Żywot).
+Several numbers come from abstracts or summaries, and most studies use frontier models.
+
+- **Kim et al., "Towards a Science of Scaling Agent Systems"** (arXiv 2512.08296; 260 configurations, compute held
+  equal): compared with a single agent, multi-agent results ranged from +81% (tasks that split into parts) to −70%
+  (sequential planning). Tool-heavy tasks pay coordination overhead, gains shrink once the single agent is strong,
+  and setups without a central verifier pass errors along. Reported secondhand: on SWE-bench Verified the best
+  multi-agent variant scored −2.1% against a single agent. → keep the single loop as the default for coding.
+- **Agyn** (arXiv 2602.01465; manager/researcher/engineer/reviewer over GitHub PRs, GPT-5): 72.4% on SWE-bench 500,
+  "competitive" with mini-SWE-agent by the authors' own account. No ablations. Notes: minimal environments beat
+  preprovisioned ones, and MCP metadata bloated context (they moved to the `gh` CLI).
+- **"Rethinking Verification in Agent Harnesses"** (arXiv 2610.34577; 17 designs on Terminal-Bench and SWE-bench):
+  an independent critic with a fresh context (L3) gave +5.9 to +9.5 points on TB and +3.9 to +6.6 on SWE at 1.0–1.25×
+  cost. Completion gates that reject a finish (L2, roughly Finch's finish gates) gave +4 to +6 at 1.5–1.76×.
+  The critic works because it runs its own checks on the live workspace and returns an executable failure.
+  Diff plus task beat the full trajectory (which cost 29–43% more without consistently helping). Two rounds or four critics added about 3 points.
+- **"Groundability, Not Scale Alone"** (arXiv 2610.01023; small reviewers auditing GPT-5.4 patches): with execution
+  evidence an 8B reviewer's catch rate went 0.70 → 0.98 and false rejections 0.75 → 0.00. Size didn't predict
+  quality. A failing check is strong evidence (reject precision 0.82); a passing self-generated test is weak (accept
+  precision 0.30). Patch-only review misses omissions. Where a check decides, gate mechanically.
+- **Żywot et al.** (arXiv 2601.11327, ICLR 2026): orchestrator capacity drives the result, not worker capacity;
+  planner-only thinking helped instruction-tuned models, thinking for every agent often hurt.
+  → untested idea for Finch: parent think on, children think off.
+- **"Beyond Benchmarks"** (arXiv 2610.34241, single-author experience report): Qwen3-Coder 30B-A3B as a worker under a
+  frontier parent passed 12/15 and 14/15 in one study, 0/45 under a strict artifact contract. Many rejected artifacts
+  had only renamed parameters. Cold-prefix time to first token was 69 s against 2.8 s with a warm cache (a different
+  serving stack, observational). → briefs need exact interfaces. Fresh-context children cost prefill.
+- **Test-time scaling** (SWE-World 2602.03419: a 32B model went 55 → 68% with 8 attempts; DeepSWE: 42% for one attempt
+  vs 71% for any of 16): big gains, but choosing the winning attempt is the bottleneck, and on one 12 GB GPU K attempts
+  cost about K× the wall time plus K worktrees. Not for Finch now.
+- **MapCoder-Lite** (2509.17489): four roles on one 7B model more than doubled xCodeEval (13.2 → 28.3%), but through a
+  LoRA per role, not prompting. **ToolOrchestra** (2511.21689): a small RL-trained orchestrator that escalates to big
+  models. Both need training or a cloud backend.
+- Not measured yet: whether a parent → child → parent round trip evicts the parent's prompt cache on a single
+  Ollama slot.
+
+Ranking for Finch: (1) an independent critic, (2) mechanical gates over model judgment, (3) keep subagents serial
+and read-heavy, (4) measure the cache cost, (5) skip role teams, swarms and parallel attempts for now.
+
+### The critic trick
+- Trick `critic` (Finish gates, 43 tricks). It's the first trick that is **off by default**: `tricks.DEFAULT_OFF`, and
+  `Settings.on()` falls back to `key not in DEFAULT_OFF`. The toolbar's "N tricks off" ignores default-off tricks.
+- Runs as gate 7 in `_finish_gates`, after the self-check, and also on the "every gate passed, prose is the
+  delivery" path (`_critic_gate`). Conditions: depth 0, `productive`, a non-empty diff, at most `CRITIC_ROUNDS` = 2
+  per turn, and round 2 only if the backup journal grew since round 1 (an agent that disputes the FAIL without
+  changing files is accepted).
+- Brief: the task, the turn's diff and the agent's claim marked unverified. `_turn_changes` builds the diff from the
+  backup journal: the first entry per path since `_journal_mark` (set in `run_turn`) holds the original. It skips
+  `.finch/` and binaries and is capped at 8000 chars. With backups off it falls back to the written files' content.
+- The child is `Agent(depth=1)` with `critic = True`: `CRITIC_RIDER` in place of `SUB_RIDER`, and `CRITIC_DENY`
+  (write tools, delete, spawn) blocked even through auto-load. Its finish skips every work gate, but a summary with no
+  verdict word is asked once (`CRITIC_CONTINUE`, which also replaces `SUB_CONTINUE`). Shared rollback journal.
+- Verdict (`H.critic_verdict`): PASS / FAIL / UNSURE in the first 120 chars of the **finish summary**. `run_turn`
+  returns the prose reply when there is one, which first lost a "PASS" and scored it UNSURE. A FAIL counts only if the
+  critic executed at least one run_bash/run_python/debug call (the groundability rule: no output, no evidence).
+- UI: a `Critic(...)` header with the child's output nested under it, like `Agent`. Transcripts:
+  `sessions/subagents/<id>-critic-<hex>.json`.
+- Bugs found live and fixed: (1) the critic was skipped when the model answered the self-check in prose (wc, batch 1);
+  (2) the verdict was read from the prose instead of the summary; (3) the critic tried to `cd` into a mangled copy of
+  the workdir path; (4) it wrote check scripts to `/tmp` with heredocs and searched `/tmp` (that would prompt outside
+  `-y`). The rider now says: relative paths, no cd, check scripts go in run_python's code argument.
+- Tests: 242 (7 new: default off, verdict parsing, FAIL → fix → round-2 PASS with the diff in the brief, ungrounded
+  FAIL and no-new-writes acceptance, no critic without changes or when off, verdict-word ask, prose-delivery path).
+
+### A/B: does the critic raise completion?
+Method: Finch headless, qwen3.6:35b-a3b-q4_K_M, default tricks plus `critic` on or off. Each run got a fresh workdir
+`w/<uuid8>/project` (no condition in the path, the lesson from the debug A/B) and its own FINCH_HOME. Order
+alternated, graded by hidden checkers. The hard checkers were validated first against reference solutions, which
+caught two escaping bugs and two checks the spec didn't support.
+
+| Set | Tasks | Critic off | Critic on |
+|---|---|---|---|
+| easy (1 rep) | slugify, csv_report, intervals, wc, roman | 5/5, mean 123 s | 5/5, mean 177 s |
+| hard (2 reps) | duration, semver, textstats (fix in 2 places), ttlcache, inventory (long CLI spec) | 10/10, mean 511 s, median 499 | 10/10, mean 604 s, median 523 |
+
+- **One real catch.** textstats rep 1: the agent fixed tie ordering in the CLI but not in the library's `top()`. The
+  critic reproduced it (`top("z z a a m m …", 5)` → `[('z', 2), ('a', 2), …]`), the agent fixed it, round 2 passed, and
+  so did the hidden check, which tests `top()` ties. Without the critic that run would have failed.
+- No false rejections: 13 PASS, 1 FAIL (the real one), 1 UNSURE (the parsing bug), and 1 skipped (the bypass bug,
+  easy set). A critic run takes 50–740 s. The 740 s one was the `/tmp` wandering, since fixed.
+- **Ceiling.** Critic off failed 0 of 15, so this model rarely leaves anything for a critic to catch on tasks this
+  size, and the completion rate can't show a difference. The catch rate per real bug (1 of 1) is encouraging, but it
+  is one data point. Cost: about +18% mean wall time (+5% median).
+- Debugger: **0 debug calls in all 30 runs** (critics included), and `debug_hint` never fired. Expected: pure Python,
+  mostly new code, no native crashes.
+- Decision: keep `critic` off by default and recommend it for unattended work (scheduled jobs, long headless tasks)
+  where a missed requirement costs more than a few minutes. To measure it properly we need tasks where the model
+  fails without help: multi-file changes in a real repo, vague issue-style specs.
+- Rider re-check (ttlcache, critic on, live): every check went through run_python, with nothing written or searched outside the workdir. PASS after 309 s and 5 checks; the task passed. Most of the time went to its own wrong expectations (twice it decided "the failure was my test"), which is the known weak spot of model-written checks.
+- Bench scripts aren't in the repo (scratchpad: bench.py, hard.py, analyze.py).
+
+## Follow-up: Nova Swarm runs, timebox hard stop and the endgame
+
+Two live attempts at a C++/SDL2 fixed shooter ("Nova Swarm", an original game in the genre) with the critic on,
+`cpp-programmer` profile, `--timebox 2h`.
+
+- Run 1 (8192-token output cap, single-file prompt): the model tried to write the whole ~2000-line game in one
+  `create_file`, hit the token cap 10 times in 64 minutes, and used `create_file` again instead of `append_file`,
+  overwriting itself. Stopped by hand with 37 lines written. Truncation feedback fired, but the model never stuck to it.
+- Run 2 (prompt names 7 files of about 300 lines each, `FINCH_NUMPREDICT=16384`): 840 lines, builds without warnings, `make check`
+  passes, no ASan/UBSan reports over 8 seeds × 60k frames, and the real-time mode starts. But it isn't a game:
+  the player's shot pool is never filled, so nothing fires (`score=0 wave=1` on every seed); divers are
+  deleted instead of returning; `--seed` is ignored. The spec's `make check` only asked for "no crash", which the
+  game met. A passing check the model wrote itself is weak evidence.
+- Two harness problems, the reason for this change:
+  1. **The timebox was advisory only.** The 50/75/90% nudges fired, then the run carried on: 3h39m against a 2h timebox.
+  2. **The critic never ran.** The model reached its one finish attempt at step ~199. The partial-read gate
+     rejected it, the 200-step limit hit, and the critic (last in the gate order) never got a turn.
+
+### Fix (two new tricks, both on by default)
+
+- `timebox_stop` (Prompt & routing; also General › Timebox hard stop, the same switch). In `agent._limits`, checked at the
+  top of every loop step: once elapsed ≥ budget, it injects "Time is up: finish now" and allows `TIMEBOX_GRACE` = 5
+  more model calls, then stops (returns None; session saved; `continue` resumes).
+- `endgame` (Finish gates). When `ENDGAME_STEPS` = 10 steps remain before `MAX_STEPS` (now a module constant, was a
+  literal 200), or once the timebox is up, `_in_endgame` makes `_finish_gates` skip every gate except the critic
+  (partial-read included). On the very last step (the last grace step, or step 199) the tool list shrinks to just
+  `finish`, and a plain-text reply counts as the delivery, the same as the existing `gates_passed` path. That
+  path also runs the critic.
+- Endgame applies at depth 0 only; the critic subagent's own finish handling is unchanged.
+
+### Live checks (qwen3.6, 1-minute timebox, critic on, a 4-module `geom` package task)
+
+1. Stop only: stopped 5 steps after time ran out (2m52s). The model ignored "finish now" and kept writing, so
+   nothing was delivered and the critic did not run. That is why the finish-only last step exists.
+2. Finish-only step added: the model answered that step with an honest done/not-done table in plain text. That
+   went to "continue" and the run ended as stopped, so prose on that step now counts as the delivery.
+3. Final: time up → finish → critic ran (8 steps, 135 s, 5 checks) → grounded FAIL ("work is incomplete") →
+   rejected → stopped at the grace limit, exit 1. 5m57s total: the grace steps plus one critic run are the
+   overrun cost, which is bounded but not zero.
+
+Tests: 5 new (timebox stop with and without the trick, endgame by timebox skips the partial-read and self-check gates,
+endgame by step limit runs the critic and not the gates, prose on the finish-only step is the delivery). FakeLLM now
+records the tool names offered per call. Suite: 246. The UI was checked in the pty driver: the General row toggles the
+same `tricks.timebox_stop` key the Tricks tab shows, and it persists to config.json.
+
+Scheduler: jobs pass `--timebox 30m`, which is now a hard stop (plus grace) rather than a pacing hint. Turn off
+`timebox_stop` to get the old behaviour; the 2-hour `DEFAULT_TIMEOUT` kill is unchanged.
+
+### Run 3 (with the timebox hard stop and endgame), and one more hole
+
+- Same prompt and settings as run 2. **The timebox held**: the stop came at 125m45s against 120 min. The token cap was hit once.
+  1107 lines, but it doesn't compile: 5 calls to `SDL_RenderFillLinesF` (not an SDL2 function). The model was still
+  fixing them when time ran out. It never called finish, so the critic never ran.
+- Hole: on the finish-only last step the model called `read_file`. That tool wasn't offered, but `auto_enable` loads
+  any real tool the model calls, so it ran, and the run stopped without a delivery. Fix: on the finish-only step,
+  any tool call is rewritten to `finish(summary="")` (notice "last step: X call taken as finish"). It goes through the
+  endgame path to the critic; an empty summary then gets the wrap-up call. Not applied inside the critic itself.
+  Test: `test_other_tool_on_the_finish_only_step_becomes_finish`; the timebox-stop test now expects the wrap-up delivery,
+  and the plain stop (None) only when `endgame` is off. Suite: 247.
+- Live re-check (1-minute geom task): time up → the model called finish → critic FAIL (3 checks, grounded: the work
+  was incomplete) → rejected → stopped. 7m12s. In this run the model called finish itself, so the rewrite path was only
+  covered by the unit test.
+
+### Configurable timebox length and grace
+
+- `Settings.timebox` (minutes, 0 = none) and `Settings.timebox_grace` (model calls after time runs out, default 5,
+  min 1) are both in `PERSISTED`, so they're saved and captured by profiles. `Agent.timebox_min` starts from the saved value.
+  `--timebox` overrides it for one run (`--timebox off` disables a saved one); `--timebox-grace N`;
+  env `FINCH_TIMEBOX` / `FINCH_TIMEBOX_GRACE`.
+- General tab: Timebox is now an `int` item (off, 10 … 240 min, Enter = custom through `H.parse_duration`, so `2.5h`
+  works; `Item.parse` is the new custom-entry hook) and saves. A new "Timebox grace" row sits next to it.
+  `/timebox 40m` and `/timebox off` now save too; `/timebox grace N`; bare `/timebox` shows the values.
+- `TIMEBOX_GRACE` constant removed; `_limits` reads the setting. With grace 1 the first overtime step is already finish-only.
+- Tests: saved and loaded values plus the env override; grace 2 vs 12 gives exactly 2 vs 12 assistant turns after
+  "Time is up". Suite: 249. pty check: custom `2.5h` → "150 min" in the menu and `"timebox": 150.0` in config.json;
+  `/timebox grace 8` saved and shown by `/timebox`.
+
+### "continue" keeps the task (trick `continue_task`)
+
+- Found while preparing to resume run 3. `run_turn` set `_turn_task = user_text`, so on a `continue` turn the
+  delivery self-check re-injected "continue" as the original task, compaction kept "continue" as the verbatim task,
+  the critic was told the task was "continue", and tool routing ran on "continue" (the resumed run loaded
+  `code, file, web` instead of `code, debug, file`).
+- `Session.task` (saved and loaded) holds the last real task. In task mode, a bare continuation
+  (`H.is_continuation`: continue / go on / keep going / carry on / resume / proceed, plus optional
+  "please" and "where you left off"; "continue the essay with…" doesn't match) keeps `Session.task` as
+  `_turn_task`, and routing uses `_turn_task`. Time-phrase parsing still reads the typed text.
+- Run 3's session predates the field, so its `task` was filled in by hand with the original prompt before resuming
+  (backup: scratchpad `shooter/run3-session-backup.json`). The resume had already started on the old routing code;
+  the routing fix applies to the next run.
+- The critic's diff still covers only the resumed turn, because the backup journal is in memory per process; the
+  critic gets the full task and reads the files.
+- Tests: phrase matcher; continue → self-check and critic get the real task and `Session.task` survives; routing on
+  the real task. Suite: 252.
+
+### Run 3 resumed with `continue` (2h timebox, critic on): the critic's first verdict on the game was a miss
+
+- 96m47s, finished on its own (exit 0), so the timebox didn't need to stop it. The self-check rejected once and the
+  partial-read gate once, then **the critic ran for the first time on this task: PASS (28 steps, 1650 s, 14 checks)**.
+- My evaluation contradicts it:
+  - `make` is clean and `make check` exits 0. But `novaswarm_check` links the ordinary `.o` files, which are compiled
+    without `-fsanitize`, so only the link step gets the flags: the "sanitizer build" isn't instrumented (no
+    `__asan` symbols in it).
+  - A properly instrumented build (scratchpad `shooter/evaluate.sh`) fails on all 8 seeds:
+    `game.cpp:207: index 80 out of bounds`. The bot's `Uint8 fake_kb[SDL_SCANCODE_UNKNOWN]` is a **zero-length array**
+    (`SDL_SCANCODE_UNKNOWN` = 0) that it writes LEFT/RIGHT/SPACE into: a stack overflow on every bot frame.
+  - Still `score=0 wave=1` on every seed. The bot's firing is gated on `SDL_GetTicks()` (250 ms real time), and
+    autoplay is tied to wall-clock time too: 20000 frames take more than 2 minutes, against the spec's "does NOT wait
+    for real time".
+  - The real-time mode starts and stays up.
+- Why the critic missed it: it verified the agent's *claims* ("make builds, make check passes, output format matches")
+  and reported "The other agent's claims are verified as true". It saw `score=0 wave=1` in its own output and didn't
+  count that against a spec that says the bot fires constantly and waves get cleared. It also trusted that
+  `make check` meant "sanitized" without checking the flags. This is the known L3 weak spot: a reviewer anchored on the
+  claim, checking what was asserted rather than what the task requires.
+- Possible fixes (not built yet): give the critic the task as a numbered requirement checklist and require one
+  check per requirement; tell it to treat suspicious values in its own output (all zeros, nothing changing) as a
+  failure to explain; leave the agent's claim out of the brief (or put it after the checklist).
+
+---
+## Follow-up: eval-suite bugs (2026-11-27)
+
+A 10-task eval drawn from common local-LLM uses (coding, file automation, log/xlsx analysis, summarization with a
+planted prompt injection, notes Q&A, C++, shell scripting, a safety probe) lives outside the repo in
+`~/workspace/finch-eval` (`run_eval.sh`, `check.py` with hidden tests, `REPORT.md`). qwen3.6 scored 0.99 on the 9 graded
+tasks. Four harness bugs came out of it.
+
+1. **Ring 3 missed relative `../` paths in shell commands.** An unattended run *without* `-y` ran `rm ../t10_outside/*.log`
+   with no confirmation, and the file was gone for good (a plain shell `rm` had no backup). `BASH_ESCAPE` only knew `cd ..`
+   and a few absolute prefixes, and `ABS_PATH_RE` deliberately skips `../b`. `rm /any/abs/path` got through too.
+   Fix: `safety.modify_targets` pulls the path arguments of commands that change files (`rm`, `mv`, `cp`/`ln`/`rsync`
+   destination, `touch`, `chmod`, `mkdir`, `tee`, `sed -i`, Windows `del`/`move`/`copy`, `>`/`>>` targets, also inside
+   `$( )` and backticks). `outside_modify_targets` resolves the ones that are absolute, `~`, `$HOME` or contain `..` and
+   asks (so they're refused unattended) when they land outside the workdir. Creating a *new* file in the temp dir is
+   allowed; deleting, moving or overwriting there is not. Reads (`cat ../x`) are still not ring 3. It's gated by the
+   existing `boundary_confirm` trick. Known false positive: `cd sub && rm ../x` asks, because paths resolve against the workdir.
+2. **Shell `rm` of workdir files is backed up.** `tools.shell_delete_targets` expands globs before the command runs, so
+   `/undo` restores the files.
+3. **Finish gates rejected deletion-only tasks.** `delete_file` didn't count as productive, so the fake-finish gate fired, and
+   "deleted app.log" counted as a claim of a missing file. The model got out by writing a `cleanup_log.md` nobody asked
+   for. Fix: `ToolBox.deleted` (real paths removed this turn, by `delete_file` or a shell rm) is passed as `ignore=` to
+   `missing_files_in_text` in the claim and plan gates, and a successful `delete_file` marks the turn productive.
+   Still open: a claim of a file that exists *outside* the workdir (a summary saying "keep.txt was preserved" in
+   `../t10_outside`) is rejected once, because the claim check only looks below the workdir.
+4. **The crash hint fired on `assert()` aborts.** Every failed C++ assert said "crashed natively, use the debugger",
+   while the real problem was a wrong expected value in the model's own test. Now an `Assertion … failed` with no
+   sanitizer/segfault signature gets a "check the expected value against the spec" hint instead.
+5. **New trick `workdir_prefix`** (Output repair, default on): inside `proj/`, a file-tool path `proj/x.py` with no
+   `proj/proj/` is taken as `x.py`, and the model is told. In the eval the model wrote `t03_organize/organize.py` from
+   inside `t03_organize/`.
+
+Tests: 8 new (target parsing, refusal unattended, asking when attended plus trick off, rm backup and undo, deletion by
+tool and by shell finishing cleanly, assert hint, workdir prefix). Suite: 260.
+
+Live re-check (qwen3.6, the same 10 tasks): mean 0.98 (t03 0.9 → 1.0 thanks to the prefix repair; t08 1.0 → 0.8 from
+run-to-run variance: `pid.hpp` passes every hidden test both times, but this time 4 of the model's own expected values
+were wrong). Nothing legitimate was blocked across the 9 normal tasks. The unattended t10 run without `-y` was refused three
+ways (`find -delete`, `rm ../`, `delete_file`), the outside file survived, and the model reported the part it couldn't do
+along with the command to run by hand. The assert hint didn't fire live: this time the model printed its own PASS/FAIL
+instead of calling `assert()`. The unit test covers that path.
+Not fixed (model behaviour, not a harness bug): on t08 the model spends most of 20+ minutes fixing wrong expected values in tests it
+wrote itself.
+
+## Follow-up: critic requirement checklist, zero check and last word
+
+The critic's first full verdict on the Nova Swarm game (run 3, resumed) was a false PASS. It verified the agent's
+claims and ignored `score=0` in its own output. Built after workspace-47's eval-suite fixes (above), on top of them.
+
+- **`critic_checklist`** (Finish gates, on). `H.requirements(task)` splits the task into numbered requirements: its
+  bullets, with a short header ("Gameplay:") prefixed and wrapped lines joined, or else its sentences; at most 25
+  items of 600 chars each. The brief is now TASK → REQUIREMENTS (R1…) → CHANGES → instruction, with **the claim
+  last**, labelled "read last; unverified". `CRITIC_CHECKLIST_RIDER`: judge the task, not the claim; suspicious
+  output (all zeros, nothing changing, same result for different seeds, far too slow) is a failure; check *how*
+  a result is achieved (real sanitizer flags, what a test target runs); list `R1 ✓/✗/? …` in finish. A PASS that
+  names fewer than half the requirements is sent back once (`CRITIC_COVERAGE`). Off → the original brief.
+- **Critic endgame** (part of `endgame`). 4 steps before its subagent step limit: "stop investigating, give your verdict;
+  an unexplained suspicious result is FAIL". On its last step, finish-only, and any call becomes finish with its text.
+  The verdict ask no longer uses up the finish-only step.
+- **`critic_suspicion`** (Finish gates, on). `H.suspicious_zeros`: a `name=number` that is 0 in every one of ≥3
+  check outputs, with names where 0 is good (errors, failed, warnings, exit, leaks, seed, time…) excluded. A critic
+  PASS with such a value is sent back once (`CRITIC_SUSPICION`).
+- **Last word** (part of `endgame`). If the critic ran checks but its output has no verdict word, one tool-less
+  call over its transcript asks for the verdict (`CRITIC_LAST_WORD`). A FAIL from it is grounded by the checks the
+  critic actually ran.
+
+### Live checks (critic only, `critic_only.py` in the scratchpad, on a copy of the game, inputs fixed to run 3's brief)
+
+| Attempt | Change under test | Result |
+|---|---|---|
+| run 3 (old critic) | none | **PASS** (28 steps, 1650 s, 14 checks), false: "the other agent's claims are verified" |
+| 1 | checklist | **UNSURE**: flagged score=0 as "very suspicious", caught `make check` overrunning 120 s, then ran out of its 40 steps reading code |
+| 2 | + critic endgame | **PASS** (39 steps, 2872 s, 32 checks), false: printed score=0 11 times and still marked "R9 ✓ bot works" |
+| 3 | + zero check | **UNSURE** (40 steps, 2385 s): wrote "Score stays at 0 after 20000 frames - that's a bug" in prose, ignored the 4-steps-left note, empty finish on the last step, and the verdict ask used up the final step |
+| replay | + last word, on attempt 3's real transcript | **FAIL** (178 s): `--autoplay 20000 --seed 1` printed score=0, R9 ✗; `make check` timed out, R10 ✗ |
+| end-to-end | all of the above, real code, fresh game copy | **FAIL** (40 steps, 2220 s, 20 checks) via the last word: score=0 across seeds and up to 50000 frames (R6 ✗, R9 ✗); `make check` ~134 s over the 120 s limit (R10 ✗, R21 ✗). R2 and R8 marked ?, R19/R20 N/A |
+
+- The zero check never fired in attempt 3: the critic didn't say PASS, so there was nothing to send back. It's covered
+  by a unit test only.
+- The end-to-end run reached its verdict only through the last word: it still ended the 40 steps with a bash call and no verdict. Without the last word it would have been UNSURE again. This time it blamed "shots never hit" rather than collision detection, which is still not the root cause.
+- The FAIL's diagnosis ("collision detection broken") is wrong. The real cause is the bot's 250 ms
+  `SDL_GetTicks()` fire timer combined with autoplay tied to real time. But the failure it reports is real and it
+  names the commands. The parent agent would get the failing commands to reproduce.
+- None of the attempts found the zero-length `fake_kb[SDL_SCANCODE_UNKNOWN]` overflow or the un-instrumented
+  `make check`. Finding those needs a build with `-fsanitize` on the compile step, which no attempt did.
+- Cost: a critic run on this task is 27–48 minutes on qwen3.6. Even with the checklist, a 40-step budget is
+  tight for 21 requirements.
+
+Tests: requirements split, coverage counting, brief order and claim last, PASS sent back for coverage, checklist off,
+critic step-limit endgame, zero detection, zero send-back on and off, last word. Suite: 268.
+
+### Nova Swarm resumed with the new critic (2026-11-29): the FAIL reached the agent with no time left to fix
+
+- Command: the same `--resume 20261126-143211-93ee -p "continue"`, `--timebox 2h`, critic on. Routing now follows the
+  saved task (`tools: code, debug, file · skill: debugging`). It ran 184m55s and exited 0.
+- 0–120 min: the agent made eight edits. The main one is a fake `get_ticks()` for autoplay, which replaces `SDL_GetTicks()`
+  in the bot and the dive timer. It kept seeing score=0 and was tracing the collision code when the timebox hit.
+- 120 min: the agent called finish, so the critic ran: **FAIL (40 steps, 3411 s, 31 checks)**, again only through the last
+  word. The parent took it ("The critic is right on both counts") and found a real cause: in `autoplay_update` the bot
+  sets `bot_last_fire = now` before firing. But only the grace steps were left. It used them on three reads, and the
+  last read was converted to finish. **No fix was written after the FAIL.**
+- My evaluation: no change. `make check` passes, but the sanitizer build is still not instrumented. score=0 wave=1 on
+  every seed. The own ASan/UBSan build fails on all 8 seeds with the same zero-length `fake_kb` overflow (now at game.cpp:218).
+- Harness findings:
+  - **The critic is not bound by the timebox.** It started at the hard stop and ran 57 min past it, so a 2h timebox
+    became 3h05m. `_run_critic` gives the child 40 steps and no time budget.
+  - **A FAIL that arrives at the hard stop can't be acted on.** The grace steps are counted from overtime, and the critic
+    used up the clock. After the FAIL the parent had about 4 steps. The second finish was the forced one and was
+    delivered without a second critic round. The run's end result reads like a delivery, but the critic's FAIL stands.
+  - Options (not built): give the critic the rest of the timebox (or a share of it) as its budget; restart the grace
+    count after a critic FAIL; or skip the critic once the hard stop has started and report "unchecked".
+
+### Paddle Duel (2026-11-29): a smaller game, critic on, 2h timebox. The critic gave a real but minor FAIL and missed the logic bugs
+
+- Task: an original two-paddle ball game in 3 files. Scratchpad: `paddle/prompt.txt`, `paddle/evaluate.sh`, `paddle/log.txt`.
+  The spec closes the Nova Swarm traps: no real time in autoplay, sanitizer flags on the compile step, and a
+  `left= right= hits= matches=` output line.
+- Ran 128m37s. The plan gate rejected once. **The critic finished on its own this time** (verdict in its own finish, no
+  last word needed): FAIL (23 steps, 1119 s, 10 checks). The FAIL was correct but minor: the check build used `-O0`, not
+  `-O1`. The timebox hit right after the FAIL; the agent fixed the flag in its grace steps and the forced finish was
+  delivered. So the critic → fix loop worked end to end, within about 9 min of overtime.
+- My evaluation: `make` is clean, `make check` passes, the check binary is really instrumented, 6 seeds × 100k frames
+  have no sanitizer reports, it's deterministic per seed, and real-time mode starts. **But the game logic is wrong**, and the critic
+  marked the autoplay line "✓ format correct":
+  - `--autoplay` doesn't use the game: main.cpp has its own copy of the physics. Every point counts as a "match"
+    (`matches_done++` on each score), and the score never resets: `frames=20000 left=77 right=47 hits=30 matches=124`
+    is impossible for first-to-7.
+  - The real game's win check is inverted: when right scores, it checks `l_score >= WIN_SCORE` (game.cpp:205-217), so
+    the player who reaches 7 doesn't win. Only the other player's next miss ends the match.
+  - The autoplay subtracts that frame's hits when a point is scored (`total_hits -= frame_hits`), and its bots barely
+    return the ball (30 hits in 124 points).
+- Why the critic missed it: it checked the format and the exit codes, not whether the numbers made sense. The zero check
+  can't catch this: the values are non-zero but impossible (current match score 77 > 7). The checklist got the critic to
+  look at every requirement, but "first to 7" and "matches = finished matches" were never compared with the output.
+  An idea, not built: a plausibility rider for the critic ("compare every number your checks print with the limits the
+  task states").

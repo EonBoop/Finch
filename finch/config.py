@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass, field, asdict
 
 from . import osutil
+from .tricks import DEFAULT_OFF
 
 FINCH_HOME = os.path.expanduser(os.environ.get("FINCH_HOME") or "~/.finch")
 CONFIG_FILE = os.path.join(FINCH_HOME, "config.json")
@@ -76,6 +77,8 @@ class Settings:
     bash_timeout: int = 120
     stream_timeout: int = 900          # silence allowed in a reply (Ollama sends nothing while a tool call is written)
     subagent_steps: int = 40           # model calls a spawn_agent child gets before it is stopped
+    timebox: float = 0.0               # default time budget per task in minutes (0 = none); --timebox overrides
+    timebox_grace: int = 5             # model calls allowed after the timebox runs out (timebox_stop trick)
     python: str = ""                   # interpreter for run_python / test guard
     offline: bool = False              # web tools are not even assembled into the prompt
     allow_env_mutation: bool = False
@@ -88,13 +91,13 @@ class Settings:
     soul: str = ""                     # active SOUL.md persona ("" = none), see souls.py
     system_prompt: str = ""            # user's custom system prompt text
     system_prompt_mode: str = "builtin"  # builtin (text ignored) | append (after built-in) | replace (task prompt)
-    tricks: dict = field(default_factory=dict)   # trick key -> bool (missing = on)
+    tricks: dict = field(default_factory=dict)   # trick key -> bool (missing = on, except tricks.DEFAULT_OFF)
     tools_off: list = field(default_factory=list)    # built-in tool names and "mcp:<server>" turned off
     skills_off: list = field(default_factory=list)   # skill names hidden from the skills tool
 
     def on(self, key):
         """Is this harness trick enabled? (see tricks.py)"""
-        return bool(self.tricks.get(key, True))
+        return bool(self.tricks.get(key, key not in DEFAULT_OFF))
 
     def set_trick(self, key, value):
         self.tricks[key] = bool(value)
@@ -159,6 +162,11 @@ def load_settings():
         s.think = _tri(env["FINCH_THINK"])
     if env.get("FINCH_KEEPALIVE"):
         s.keep_alive = env["FINCH_KEEPALIVE"]
+    if env.get("FINCH_TIMEBOX"):
+        from .heuristics import parse_duration
+        s.timebox = parse_duration(env["FINCH_TIMEBOX"]) or 0.0
+    if env.get("FINCH_TIMEBOX_GRACE"):
+        s.timebox_grace = int(env["FINCH_TIMEBOX_GRACE"])
     if env.get("FINCH_BASH_TIMEOUT"):
         s.bash_timeout = int(env["FINCH_BASH_TIMEOUT"])
     if env.get("FINCH_UNSAFE") == "1":
@@ -183,7 +191,7 @@ def load_settings():
 
 
 PERSISTED = ("model", "num_ctx", "num_predict", "think", "offline", "host", "backend", "openai_base_url",
-             "temperature", "keep_alive", "bash_timeout", "stream_timeout", "subagent_steps", "theme", "soul", "system_prompt", "system_prompt_mode", "tricks", "tools_off", "skills_off",
+             "temperature", "keep_alive", "bash_timeout", "stream_timeout", "subagent_steps", "timebox", "timebox_grace", "theme", "soul", "system_prompt", "system_prompt_mode", "tricks", "tools_off", "skills_off",
              "verbose", "lang_hint")
 
 
@@ -205,25 +213,49 @@ WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), 
 PROFILE_NAME = re.compile(r"^[\w][\w.-]{0,47}$")
 
 
+PKG_PROFILES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "builtin_profiles")
+# Merge keys (built-in profiles use them so loading one doesn't wipe your own toggles):
+# names listed are switched on / hidden, everything else keeps its current value.
+MERGE_KEYS = ("tools_on", "skills_on", "skills_hide", "tricks_on")
+
+
 def profile_path(name):
     return os.path.join(PROFILES_DIR, name + ".json")
 
 
-def list_profiles():
-    """[{name, path, data, mtime}] sorted by name; unreadable files are skipped."""
+def builtin_profile_path(name):
+    return os.path.join(PKG_PROFILES, name + ".json")
+
+
+def _read_profiles(base, builtin):
     out = []
-    if os.path.isdir(PROFILES_DIR):
-        for f in sorted(os.listdir(PROFILES_DIR)):
+    if os.path.isdir(base):
+        for f in sorted(os.listdir(base)):
             if f.endswith(".json"):
-                p = os.path.join(PROFILES_DIR, f)
+                p = os.path.join(base, f)
                 try:
                     with open(p, encoding="utf-8") as fh:
                         data = json.load(fh)
                 except Exception:
                     continue
                 if isinstance(data, dict):
-                    out.append({"name": f[:-5], "path": p, "data": data, "mtime": os.path.getmtime(p)})
+                    out.append({"name": f[:-5], "path": p, "data": data, "mtime": os.path.getmtime(p),
+                                "builtin": builtin, "desc": str(data.get("description") or "")})
     return out
+
+
+def list_profiles(include_builtin=True):
+    """[{name, path, data, mtime, builtin, desc}] sorted by name; unreadable files are skipped.
+    A saved profile with a built-in's name replaces it."""
+    out = _read_profiles(PROFILES_DIR, False)
+    if include_builtin:
+        mine = {p["name"] for p in out}
+        out += [p for p in _read_profiles(PKG_PROFILES, True) if p["name"] not in mine]
+    return sorted(out, key=lambda p: p["name"])
+
+
+def is_builtin_profile(name):
+    return not os.path.exists(profile_path(name)) and os.path.isfile(builtin_profile_path(name))
 
 
 def snapshot(s):
@@ -240,14 +272,17 @@ def save_profile(s, name):
 
 
 def load_profile(name):
+    path = profile_path(name)
+    if not os.path.exists(path) and PROFILE_NAME.match(name or "") and os.path.isfile(builtin_profile_path(name)):
+        path = builtin_profile_path(name)
     try:
-        with open(profile_path(name), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
         raise ValueError(f"no profile named '{name}'")
     except Exception as e:
         raise ValueError(f"profile '{name}' is unreadable: {e}")
-    return {k: v for k, v in data.items() if k in PERSISTED}
+    return {k: v for k, v in data.items() if k in PERSISTED or k in MERGE_KEYS}
 
 
 def apply_profile(s, data):
@@ -255,6 +290,14 @@ def apply_profile(s, data):
     for k, v in data.items():
         if k in PERSISTED:
             setattr(s, k, copy.deepcopy(v))
+    for n in data.get("tools_on") or []:
+        s.set_tool(n, True)
+    for n in data.get("skills_on") or []:
+        s.set_skill(n, True)
+    for n in data.get("skills_hide") or []:
+        s.set_skill(n, False)
+    for n in data.get("tricks_on") or []:
+        s.set_trick(n, True)
     s.host = normalize_host(s.host)
 
 
@@ -262,14 +305,25 @@ def profile_diff(s, data):
     """Settings keys where the profile differs from the current settings."""
     norm = lambda v: sorted(map(str, v)) if isinstance(v, list) else v      # toggle lists are sets
     cur = snapshot(s)
-    return [k for k in PERSISTED if k in data and norm(cur.get(k)) != norm(data[k])]
+    out = [k for k in PERSISTED if k in data and norm(cur.get(k)) != norm(data[k])]
+    if any(not s.tool_on(n) for n in data.get("tools_on") or []):
+        out.append("tools_off")
+    if any(not s.skill_on(n) for n in data.get("skills_on") or []) or \
+            any(s.skill_on(n) for n in data.get("skills_hide") or []):
+        out.append("skills_off")
+    if any(not s.on(n) for n in data.get("tricks_on") or []):
+        out.append("tricks")
+    return list(dict.fromkeys(out))
 
 
 def delete_profile(name):
+    """Delete a saved profile (a built-in of the same name shows again). Built-ins can't be deleted."""
     try:
         os.remove(profile_path(name))
         return True
     except FileNotFoundError:
+        if is_builtin_profile(name):
+            raise ValueError(f"'{name}' is a built-in profile and can't be deleted")
         return False
 
 

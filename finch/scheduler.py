@@ -42,7 +42,7 @@ TICK = 15                       # seconds between runner checks
 ONCE_GRACE = 24 * 3600          # a one-off job later than this is marked missed
 BUSY_DEFER_MAX = 30 * 60        # max wait for an interactive task to finish
 DEFAULT_TIMEOUT = 2 * 3600      # hard kill
-DEFAULT_TIMEBOX = 30.0          # soft budget (minutes) passed as --timebox
+DEFAULT_TIMEBOX = 30.0          # budget (minutes) passed as --timebox (a hard stop when timebox_stop is on)
 KEEP_LOGS = 30                  # per job
 MIN_INTERVAL = 60
 
@@ -991,7 +991,7 @@ def cli_main(argv):
     a.add_argument("--soul")
     a.add_argument("--name")
     a.add_argument("-y", "--yes", action="store_true", help="auto-approve risky actions (hard ring stays on)")
-    a.add_argument("--timebox", type=float, default=DEFAULT_TIMEBOX, help="soft budget in minutes (0 = none)")
+    a.add_argument("--timebox", type=float, default=DEFAULT_TIMEBOX, help="time budget in minutes (0 = none)")
     a.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT / 60, help="hard kill after N minutes")
     sub.add_parser("list", help="list jobs")
     for c, h in (("run", "run a job now"), ("pause", "pause a job"), ("resume", "resume a job"),

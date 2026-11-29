@@ -69,7 +69,7 @@ Finch runs the same on Linux, macOS and Windows; nothing needs configuring. What
   Without `less`, logs are shown inline.
 - Config lives in `~/.finch` on every platform (`C:\Users\<you>\.finch` on Windows); `FINCH_HOME` overrides it.
 
-Options: `-C dir` (working directory), `--ctx 65536`, `--think on|off|auto`, `--timebox 40m`, `--offline`,
+Options: `-C dir` (working directory), `--ctx 65536`, `--think on|off|auto`, `--timebox 40m` (this run only; `off` disables a saved one), `--timebox-grace 5`, `--offline`,
 `--resume [id]`, `-y` (auto-approve permission prompts; the hard safety rings stay on), `-v`.
 Scheduled jobs from the shell: `finch schedule add|list|run|pause|resume|rm|log|when|test|start|stop|status`
 (see [Scheduled jobs](#scheduled-jobs)).
@@ -90,7 +90,7 @@ Scheduled jobs from the shell: `finch schedule add|list|run|pause|resume|rm|log|
 | `/think on\|off\|auto` | thinking tri-state (`auto` = don't send the field; model default) |
 | `/ctx 64k` | context window (`num_ctx`) |
 | `/mode auto\|task\|chat` | override Q&A/task routing |
-| `/timebox 40m` | time budget per task (also detected in task text: "timebox 40 minutes", "within 1.5 hours") |
+| `/timebox 40m` | time budget per task, saved as the default (`off` to clear, `grace 5` for the wind-down steps, bare `/timebox` shows the current values). Also detected in task text: "timebox 40 minutes", "within 1.5 hours" |
 | `/todo` `/undo` | show the plan · roll back the agent's last file change |
 | `/compact` `/clear` | summarise now · new session |
 | `/sessions` `/resume` | saved sessions (`~/.finch/sessions/`) |
@@ -104,22 +104,23 @@ Scheduled jobs from the shell: `finch schedule add|list|run|pause|resume|rm|log|
 
 | Small models can't… | Finch does it for them | Where |
 |---|---|---|
-| …fit all tools in context | **Flat prefill**: 9 core tools with minimal schemas (no per-param descriptions); categories (file/code/web/memory/mcp) loaded by keyword routing; advanced tools via `enable_tools`; skills listed inline (name + one line) in the `skills` tool, so one call loads the right one (**inline skill index**; off = list first, then load), and the task prompt says to load a fitting skill before planning (**skill-first rule**). A skill can also be **preloaded**: one with `preload: agent` is added to the task when routing picks that category, so "use subagents…" starts with the `delegate` steps. A known tool that isn't loaded is loaded on the fly instead of refused. | `heuristics.route_categories`, `agent.tool_surface` |
+| …fit all tools in context | **Flat prefill**: 9 core tools with minimal schemas (no per-param descriptions); categories (file/code/web/memory/mcp) loaded by keyword routing; advanced tools via `enable_tools`; skills listed inline (name + one line) in the `skills` tool, so one call loads the right one (**inline skill index**; off = list first, then load), and the task prompt says to load a fitting skill before planning (**skill-first rule**). A skill can also be **preloaded**: one with `preload: agent` is added to the task when routing picks that category, so "use subagents…" starts with the `delegate` steps, and "draw diagrams of this code…" with the `code_diagrams` steps (`preload: diagram`: a diagram word plus a code word, so a diagram of your network doesn't count). A known tool that isn't loaded is loaded on the fly instead of refused. | `heuristics.route_categories`, `agent.tool_surface` |
 | …tell chit-chat from work | **Q&A/task layering**: questions get a chat system prompt and read-only tools, answer once and stop; write/run calls are blocked in chat mode. Short follow-ups continue an in-progress task. | `heuristics.is_qa`, `agent._loop` |
 | …escape tool loops | **Signature-level anti-loop ladder**: identical consecutive call is blocked (3×); 5-in-a-row nudge; 8 in a row with 4 identical → tool disabled; calling a disabled tool: nudge at 3, **context hard reset** at 10. Research guard counts only *repeated identical* queries. Todo guard. Per-tool failure ladder: 3 fails → strategy hint (edit_file → disabled, rewrite with create_file). | `agent._loop` |
 | …stop circling on one file | **Shotgun-edit guard**: 4 successful edits of the same file without convergence → "find the root cause first" (2 hints max, never disables). | `heuristics.EditConvergenceGuard` |
 | …recover from empty output | **Empty-turn ladder**: nudge at 3, hard reset to task + plan + file listing at 6 (max 3 resets), then graceful exit. Unclosed `<think>` counts as empty. Truncation at the token cap gets **"skeleton then append"** chunking feedback. A reply that **stalls** (no data for `stream_timeout`, usually one huge tool call) gets "write it in pieces" feedback, stricter each time, instead of an identical retry. | `agent._loop` |
 | …emit valid tool calls | **Format-leak salvage**: JSON in text, ```json fences, `<tool_call>` tags, gemma `call:name{…}`, placeholder quotes `<\|"\|>`, bare `finish(summary="x")`. **Loose salvage** also takes the name under `action`/`function`/`tool` with flat arguments (`{"action": "list_dir", "path": "."}`) and Python `None`/`True`/`False`. Tool-name aliases (`write_file`, `bash`, …) and argument aliases (`file_path`, `cmd`, …). Missing-argument errors include a correct example. | `heuristics.try_parse_tool_calls`, `tools.ALIASES` |
-| …self-debug | **Test guard**: when tests exist, the harness runs them itself before accepting `finish` and feeds back the exact failure (`file:line` + the `E` line). pytest → unittest fallback → skip if Python is missing. A broken third-party pytest plugin is detected and retried with autoload off. | `heuristics.run_test_guard` |
-| …stay honest at the end | **Finish gates**, each capped so they can't deadlock: fake finish (no work done) · test guard · claimed files must exist somewhere below the workdir (subdirs, `build/`, `dist/` and dot dirs included) · files named in the plan must exist · plan must be ticked · **delivery self-check** re-injects the original task once. An empty final summary triggers a wrap-up call. | `agent._finish_gates` |
-| …edit code safely | **Rollback everywhere**: backup before every write (`.finch/backups/`), including in-place shell edits (`sed -i`, `>` redirects) detected in commands, ignoring redirects that write no file (`2>/dev/null`, `2>&1`, `>&2`); `delete_file` goes to `.finch/trash/`; **clobber guard** refuses to overwrite a big file with a much smaller one unless `replace=true`; `/undo`. | `tools.Rollback`, `tools.bash_snapshot` |
-| …write escaped code | **Auto-repair**: a `.py` file that fails to compile because of literal `\n` sequences is unescaped (kept only if it then compiles). Edits retry with unescaped `old` text. | `tools.auto_repair` |
+| …self-debug | **Test guard**: when tests exist, the harness runs them itself before accepting `finish` and feeds back the exact failure (`file:line` + the `E` line). pytest → unittest fallback → skip if Python is missing. A broken third-party pytest plugin is detected and retried with autoload off. **Debug tool**: one call runs a program under gdb/lldb/pdb and returns the stops (location, backtrace, locals); a native crash in `run_bash` output gets a hint with the exact `debug` call (**crash → debugger hint**); a failed C/C++ `assert()` gets a "check the expected value against the spec" hint instead, since it is a failed check, not a crash. See [Debugging](#debugging-gdb--lldb--pdb). | `heuristics.run_test_guard`, `debugger.py` |
+| …stay honest at the end | **Finish gates**, each capped so they can't deadlock: fake finish (no work done; a deletion counts as work) · test guard · claimed files must exist somewhere below the workdir (subdirs, `build/`, `dist/` and dot dirs included; files the agent deleted this turn are a report, not a claim) · files named in the plan must exist · plan must be ticked · **delivery self-check** re-injects the original task once. An empty final summary triggers a wrap-up call. Optional **independent critic** (off by default): a fresh read-only subagent gets the task and the diff, runs its own checks and can reject finish with a failing command. **Endgame**: in the last 10 of the 200 steps, or once the timebox is up, the other gates stop rejecting so a finish isn't lost at the limit; only the critic still checks (trick `endgame`, Tricks › Finish gates). | `agent._finish_gates`, `agent._limits` |
+| …edit code safely | **Rollback everywhere**: backup before every write (`.finch/backups/`), including in-place shell edits (`sed -i`, `>` redirects) and shell `rm` of workdir files (globs expanded) detected in commands, ignoring redirects that write no file (`2>/dev/null`, `2>&1`, `>&2`); `delete_file` goes to `.finch/trash/`; **clobber guard** refuses to overwrite a big file with a much smaller one unless `replace=true`; `/undo`. | `tools.Rollback`, `tools.bash_snapshot` |
+| …write escaped code | **Auto-repair**: a `.py` file that fails to compile because of literal `\n` sequences is unescaped (kept only if it then compiles). Edits retry with unescaped `old` text. **Workdir-prefix repair**: inside `proj/`, a file-tool path `proj/app.py` (with no `proj/proj/`) is taken as `app.py`, and the model is told. | `tools.auto_repair` |
 | …crawl huge files | **Crawl guard v2**: byte budget (2× file size, clamped 64KB–512KB). It never refuses: past the budget it throttles to 2000 chars/read and teaches the "one script" approach. Nudges at reads 4 and 10. | `tools.ToolBox.t_read_file` |
 | …manage long contexts | **Tiered compaction** by preflight estimate *and* actual `prompt_eval_count`: 60% → truncate old tool outputs, 75% → summarise older turns, 90% → full rebuild. The summary carries the verbatim task, the live plan and the workdir listing. Overflow errors force L3. Tiers re-arm when usage drops. | `agent.compact` |
 | …keep the plan alive | Stale-plan nudge after 4 productive steps without a todo update. | `agent._loop` |
 | …survive a flaky server | 500s → compact + inject a path-breaking message (same messages on a degraded runner reproduce the same failure); exponential backoff; optional restart hook `FINCH_OLLAMA_RESTART_CMD` after 4 consecutive 500s. `keep_alive=30m` is sent top-level so the model isn't unloaded mid-task. Bash runs in its own process group and the whole tree is killed on timeout. | `agent._loop`, `llm.py` |
-| …be trusted with your disk | **Safety rings**: ① irreversible ops refused outright (`rm -rf /`, `mkfs`, `dd of=/dev/sd*`, `curl … \| sh`, `shutdown`…) · ② uninstalls / env mutation need confirmation, and are denied when unattended; recursive deletes only inside the workdir · ③ out-of-workdir paths and sensitive files (`.ssh`, `.env`, keys…) need confirmation; anything below the workdir needs none, including absolute paths to it in shell commands and sensitive-named files you put in the project (unless the workdir is your home dir); sensitive writes are always refused · ④ rollback (above). `/unsafe` bypasses ring ② only. | `safety.py` |
-| …manage wall-clock time | Timebox pacing nudges at 50/75/90%. | `heuristics.budget_nudge` |
+| …be trusted with your disk | **Safety rings**: ① irreversible ops refused outright (`rm -rf /`, `mkfs`, `dd of=/dev/sd*`, `curl … \| sh`, `shutdown`…) · ② uninstalls / env mutation need confirmation, and are denied when unattended; recursive deletes only inside the workdir · ③ out-of-workdir paths and sensitive files (`.ssh`, `.env`, keys…) need confirmation; in shell commands this covers the targets of commands that change files (`rm`, `mv`, `cp`/`ln` destinations, `touch`, `chmod`, `sed -i`, `tee`, `>` redirects, also inside `$( )`) given as absolute, `~`, `$HOME` or `../` paths; creating a *new* file in the temp dir is fine, deleting/moving/overwriting there is not; reads (`cat ../x`) are not checked; anything below the workdir needs none, including absolute paths to it in shell commands and sensitive-named files you put in the project (unless the workdir is your home dir); sensitive writes are always refused · ④ rollback (above). `/unsafe` bypasses ring ② only. | `safety.py` |
+| …resume a task | **"continue" keeps the task**: each session saves its last real task; a bare `continue` / `keep going` / `resume` carries it on, so routing, the delivery self-check, compaction and the critic all see the real task rather than the word "continue" (trick `continue_task`). | `agent.run_turn`, `heuristics.is_continuation` |
+| …manage wall-clock time | Timebox pacing nudges at 50/75/90%. **Hard stop**: when the time is up the model is told to finish, gets the **Timebox grace** steps, 5 by default (the last one offers only `finish`; a plain-text reply or any other tool call there counts as the finish attempt, so the critic still checks it), then the run stops and the session is saved. Settings on the General tab: Timebox (saved, any length; Enter for a custom value like `150` or `2.5h`), Timebox grace, Timebox hard stop (same switch as the `timebox_stop` trick). Env: `FINCH_TIMEBOX`, `FINCH_TIMEBOX_GRACE`. | `heuristics.budget_nudge`, `agent._limits` |
 | …read office files | `read_file` extracts text from **.xlsx / .xlsm / .docx / .pptx** with the standard library (spreadsheets come back as numbered rows with dates formatted, one `## Sheet:` block per sheet) and from **.pdf** via `pypdf` or `pdftotext` if either is installed (otherwise it says how to get one). Old .xls/.doc/.ppt get a LibreOffice conversion hint. A script that dies on `import openpyxl/pandas/docx…` is told to use `read_file` instead. | `docs.py`, `tools.ToolBox.t_read_file` |
 | …see | `read_file` on an image attaches it to the next request (vision models); `@image.png` in the prompt too. | `tools._read_image` |
 | (engines) | Ollama native (thinking tri-state, top-level `think`/`keep_alive`, 400-retry without `think`) or any OpenAI-compatible server (`"backend": "openai"` in config). Inline `<think>` tags are split out of content, even when torn across stream chunks. | `llm.py` |
@@ -144,7 +145,7 @@ Pick one from the Soul tab in `/settings`, with `/soul <name>`, with `--soul nam
 |---|---|
 | `<workdir>/.finch/souls/<name>.md` | project souls (win over the same name elsewhere) |
 | `~/.finch/souls/<name>.md` | your souls (`/soul new <name>` creates one from a template and opens `$EDITOR`) |
-| `finch/builtin_souls/` | built-in: **concise** (Hermes-style directness), **mentor**, **careful**, **friendly**, **pirate** |
+| `finch/builtin_souls/` | built-in: **concise** (Hermes-style directness), **mentor**, **careful**, **friendly**, **pirate**, **cpp-programmer**, **python-programmer** (used by the built-in profiles) |
 | `<workdir>/.finch/SOUL.md`, `~/.finch/SOUL.md` | appear as the souls **project** and **personal** |
 
 ```markdown
@@ -199,7 +200,7 @@ next run and last result. Enter on a job opens: run now, pause/resume, view last
 folder, toggle auto-approve, delete. "Background daemon" switches the daemon on and off.
 
 **How jobs run.** A due job runs headless, exactly like `finch -p "<task>" -C <folder>`, with your current settings
-(model, soul, tricks), a 30-minute timebox and a 2-hour hard limit. Output goes to `~/.finch/schedule/logs/<job>/`
+(model, soul, tricks), a 30-minute timebox (a hard stop unless `timebox_stop` is off) and a 2-hour hard limit. Output goes to `~/.finch/schedule/logs/<job>/`
 (the last 30 runs are kept). When a job finishes, the next prompt in any open Finch window shows its result, and the
 status bar shows the next or running job.
 
@@ -218,8 +219,8 @@ status bar shows the next or running job.
 
 ## Toggleable tricks
 
-Every mechanism in the table above is a named **trick** (`finch/tricks.py`, 41 of them in 7 groups) that
-can be switched off. Use the Tricks tab in `/settings`, `/tricks <key> off`, `"tricks": {"crawl_guard": false}`
+Every mechanism in the table above is a named **trick** (`finch/tricks.py`, 49 of them in 6 groups) that
+can be switched on or off. All are on by default except `critic`. Use the Tricks tab in `/settings`, `/tricks <key> off`, `"tricks": {"crawl_guard": false}`
 in config.json, or `FINCH_ABLATION=key1,key2` (Mingbird's ablation names `finish_gate`, `anti_loop` and
 `flat_prefill` are accepted as aliases). "Disable all tricks" gives you a plain agent loop for comparison.
 The toolbar shows how many tricks are off.
@@ -273,6 +274,72 @@ not ten file dumps, which matters on a 32K window.
 - The built-in `delegate` skill tells the model how to split work and brief subagents (see below). It only
   shows up where `spawn_agent` can be used, so it's hidden inside subagents and when the tool is off.
 
+### Independent critic (optional)
+
+`/tricks critic on` (or the Tricks tab, Finish gates) adds a last check before a task is accepted. A fresh, read-only
+subagent gets only the task and the diff of this turn's changes, runs its own checks (edge cases, every item the task
+names) and finishes with PASS, FAIL or UNSURE. A FAIL that comes with a command it actually ran rejects the finish,
+and the agent gets the failing check to reproduce and fix. A FAIL with no executed check is ignored.
+
+**Requirement checklist** (trick `critic_checklist`, on whenever the critic is on): the task is split into numbered
+requirements (its bullet points, or its sentences) and the critic must check and list every one (`R1 ✓ … R2 ✗ …`).
+It is told to treat suspicious output (all zeros, nothing changing, the same result for different seeds) as a
+failure, and to check how a result is achieved (does the "sanitizer build" really compile with the flags?). The
+agent's claim comes last in its brief. A PASS that lists fewer than half the requirements is sent back once.
+
+Two backstops, because a small critic can see `score=0` eleven times and still write PASS. **Zero check** (trick
+`critic_suspicion`): a PASS is sent back once if a value like `score=` or `wave=` was 0 in every one of 3+ of its check
+outputs (values where 0 is good, like `errors=` or `failed=`, are ignored). **Critic endgame** (part of `endgame`): 4 steps
+before its step limit the critic is told to give its verdict. If it ran checks but still gave no verdict, one
+tool-less call over its transcript asks for one.
+
+```
+● Critic(check the changes against the task)
+    ● Python(from textstats import top …)
+  ⎿  critic: FAIL (8 steps, 101s, 6 checks run)
+     FAIL: top() does not order ties alphabetically: top("z z a a m m …", 5) returned [('z', 2), ('a', 2), …]
+```
+
+- At most 2 rounds per task, and the second only after the agent changed files. If the agent disputes the FAIL without
+  changing anything, its finish is accepted.
+- It can't write, delete or start subagents. Its transcript goes to `~/.finch/sessions/subagents/`.
+- **Off by default:** each round is a full subagent run (about 1–5 minutes on a local model). In a 30-run test on
+  qwen3.6 it caught one real missed requirement, rejected nothing that was correct and added about 18% to mean run
+  time. Worth turning on for scheduled jobs and long headless tasks.
+
+## Debugging (gdb / lldb / pdb)
+
+The `debug` tool runs a program under a debugger in **one call** and returns a transcript. Small models can't drive an
+interactive debugger session over many turns, so the call is batch: the program runs, every stop prints the location,
+a backtrace and the local variables, your extra commands run, and it continues. That repeats up to 5 stops, then the
+program runs to the end.
+
+```
+debug(target="./report", args="catalog.csv orders.txt")                       # no breakpoints: stop at the crash
+debug(target="calc.py", breakpoints=["calc.py:11 if not nums"], commands=["p name"])
+debug(target="-m pytest", args="tests/test_x.py -x", breakpoints=["parse"])   # a module, a function breakpoint
+debug(target="./app", stdin="3 4\n", breakpoints=["main.cpp:42"], commands=["next", "p total"])
+```
+
+| | |
+|---|---|
+| Target | A compiled program (`./app`, `build/app.exe`) → **gdb**, or **lldb** if there is no gdb. A `.py` file or `-m module` → **pdb** (a small driver on top of the standard library's pdb, run by the project's Python). Passing a `.cpp` file returns the build command to use (`g++ -g -O0 …`). |
+| Breakpoints | `file:line`, a function name (`parse`, `Class.method`, or a C++ function), and an optional condition: `loop.cpp:30 if i == 7`. Python breakpoints on a blank or comment line move to the next code line. The result ends with each breakpoint's hit count, "never hit", or "did not resolve to any code". |
+| Commands | gdb vocabulary everywhere: `p expr`, `print`, `next`, `step`, `finish`, `until`, `up`, `down`, `list`, `info locals`, `info args`, `ptype`. They are translated for lldb (`info locals` → `frame variable`, …) and pdb (`finish` → `return`, …). `next`/`step` move within a stop and the remaining commands run at the new line. `run`, `kill` and `quit` are ignored. |
+| Crashes | A segfault, abort or uncaught exception counts as a stop, so a call with no breakpoints shows where and why the program dies (Python gets a post-mortem at the raising frame). |
+| Output | Debugger noise (debuginfod banners, thread-library lines) and the errors that leftover commands produce after the program exits are cut. Long transcripts keep the head and tail (7000 chars). Missing debug info or optimized-out variables get a hint to rebuild with `-g -O0`. |
+| Limits | Same timeout as `run_bash` (the whole process tree is killed). The program gets no keyboard: pass `stdin`. |
+
+- It's an advanced tool: routing loads it for tasks that mention debugging, crashes, segfaults, tracebacks or C++,
+  `enable_tools(["debug"])` loads it otherwise, and the `debugging` skill is preloaded for those tasks.
+- **Crash → debugger hint** (trick `debug_hint`): when `run_bash` output shows a native crash (exit 139/134,
+  "Segmentation fault", "core dumped", a sanitizer report), the result ends with the exact `debug(...)` call to make.
+- Safety: the command text goes through the same safety rings as `run_bash` (a gdb `shell rm -rf /` is refused).
+- Off switch: the Tools tab or `/tools debug off`, which also hides the `debugging` skill and the crash hint.
+- Needs gdb or lldb for native programs (`sudo apt install gdb`; macOS: lldb comes with the Xcode command line
+  tools). lldb is started with external symbol lookup off, because lldb 21 aborts while downloading symbols from
+  debuginfod. Python needs nothing extra.
+
 ## Built-in skills
 
 | Skill | For |
@@ -280,19 +347,23 @@ not ten file dumps, which matters on a 32K window.
 | `bug_fix` | reproduce, locate, minimal fix, verify |
 | `test_driven` | tests first, then the code, until green |
 | `python_project` | layout and conventions for a small Python project or CLI |
+| `cpp_project` | build (CMake / make / g++), test and fix a small C/C++ project; first compile error first |
+| `debugging` | using the `debug` tool: crash → no breakpoints; wrong value → conditional breakpoint; one hypothesis (preloaded for debug/crash/C++ tasks; hidden when `debug` is off) |
 | `code_review` | bugs, edge cases and clarity, most severe first |
 | `data_analysis` | CSV/JSON through one script instead of reading rows |
 | `web_research` | several search angles, fetch, a sourced report |
 | `explore_codebase` | map an unfamiliar project (README, search, tests) before changing it |
+| `code_diagrams` | Mermaid module map and class diagram of a codebase (Python, JS/TS), drawn by a script from the real imports and classes; the model only writes the captions |
 | `long_input` | a file, PDF or log too long for the context: search first, else read in chunks and take notes |
 | `long_output` | a long report or file written in sections so it doesn't get cut off |
 | `multi_file_change` | rename a function/class/setting across files, verified by search and tests |
 | `bulk_files` | move, sort or rename many files with a dry-run script first |
 | `delegate` | split big work into independent parts, one subagent each, with a GOAL / CONTEXT / OUTPUT / DONE WHEN / DON'T brief |
 
-They're written for small models: each is a short numbered checklist under 1000 characters that names the real
-tools, and the descriptions are kept distinct because the model chooses by description alone. The inline index
-lists up to 16 skills, so a few of your own still fit without a list round-trip.
+They're written for small models: each is a short numbered checklist under 1000 characters (a script the model
+runs as is, like the one in `code_diagrams`, doesn't count) that names the real tools, and the descriptions are
+kept distinct because the model chooses by description alone. The inline index lists up to 16 skills, so a few
+of your own still fit without a list round-trip.
 
 ## Custom skills
 
@@ -350,6 +421,21 @@ keep-alive, command timeout, stall timeout, theme, soul, tricks, tools, skills, 
 - `/profile list` and the Profiles tab mark the profile that matches the current settings and say what the others
   change ("differs: num_ctx, theme"). Enter on a profile also offers "Update it with the current settings" and delete.
 
+### Built-in profiles
+
+Two profiles ship with Finch (`finch/builtin_profiles/`). Unlike a saved profile they only change what they list,
+so loading one keeps your model, server, theme, context and every toggle they don't mention:
+
+| Profile | Soul | Also |
+|---|---|---|
+| `cpp-programmer` | `cpp-programmer`: builds with `-Wall -Wextra -g -O0`, RAII, debugs crashes with gdb/lldb and sanitizers | command timeout 300 s (builds); switches on `run_bash`, `debug`, file tools; skills `cpp_project`, `debugging`, `bug_fix`, `test_driven` on, `python_project` hidden; tricks `debug_hint`, `env_hints`, `test_guard` on |
+| `python-programmer` | `python-programmer`: idiomatic Python 3, runs pytest after each change, reads tracebacks, debugs with pdb | switches on `run_bash`, `run_python`, `debug`, file tools; skills `python_project`, `debugging`, `bug_fix`, `test_driven` on, `cpp_project` hidden; tricks `test_guard`, `env_hints`, `auto_repair` on |
+
+`/profile cpp-programmer`, `finch --profile python-programmer -p "…"`, or the Profiles tab (marked "built-in").
+Built-ins can't be deleted; saving a profile under the same name replaces the built-in for you, and deleting that
+saved profile brings the built-in back. A built-in profile is JSON with the usual settings keys plus four merge
+keys: `tools_on`, `skills_on`, `skills_hide`, `tricks_on` (lists of names to switch on or hide).
+
 ## Config
 
 `~/.finch/config.json` (written by `/settings` and by `/model`, `/ctx`, `/think`, `/offline`, `/tools`, `/skills`):
@@ -385,6 +471,6 @@ MCP (`~/.finch/mcp.json`):
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest -q tests
 ```
 
-207 tests, no backend needed; they pass on Linux and natively on Windows. For the terminal UI itself, `scripts/pty_drive.py` runs the REPL in a pseudo-terminal and
+235 tests, no backend needed (the gdb/lldb tests skip when g++ or the debugger is missing); they pass on Linux and natively on Windows. For the terminal UI itself, `scripts/pty_drive.py` runs the REPL in a pseudo-terminal and
 prints the screen (see its docstring). The suite includes a scripted fake model that drives the full loop through the finish gates, the
 anti-loop ladder, the empty-turn ladder and the chat mode. It doesn't need a running backend.

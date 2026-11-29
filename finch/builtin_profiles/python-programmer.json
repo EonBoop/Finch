@@ -1,0 +1,8 @@
+{
+ "description": "Python work: Python soul, pdb debugging, pytest test guard, escape auto-repair",
+ "soul": "python-programmer",
+ "tools_on": ["run_bash", "run_python", "debug", "create_file", "edit_file", "search_files"],
+ "skills_on": ["python_project", "debugging", "bug_fix", "test_driven"],
+ "skills_hide": ["cpp_project"],
+ "tricks_on": ["test_guard", "env_hints", "auto_repair"]
+}

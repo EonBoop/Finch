@@ -1,6 +1,6 @@
 """Registry of the harness "tricks" (Mingbird's small-model mechanisms). Each one can be
 switched off from /settings, in config.json ("tricks": {"key": false}) or with
-FINCH_ABLATION=key1,key2 for experiments. Everything defaults to on.
+FINCH_ABLATION=key1,key2 for experiments. Everything defaults to on except DEFAULT_OFF.
 
 The hard safety ring (irreversible ops refused) is deliberately NOT in this list."""
 
@@ -23,6 +23,10 @@ TRICKS = [
      "For ≤4B models: edit_file off up front, bash output trimmed, shell-vs-python hint."),
     ("timebox_parse", "Prompt & routing", "Timebox from task text",
      "Detect 'timebox 40 minutes' / 'within 1.5 hours' in the task and pace the run."),
+    ("continue_task", "Prompt & routing", "Continue keeps the task",
+     "A bare 'continue' / 'keep going' carries on the last task: self-check, compaction and the critic see the real task, not 'continue'."),
+    ("timebox_stop", "Prompt & routing", "Timebox hard stop",
+     "When the timebox runs out: tell the model to finish, allow a few more steps, then stop the run."),
     # ---- output repair
     ("salvage", "Output repair", "Tool-call salvage",
      "Turn tool calls written as text (JSON, fences, call:name{…}, finish(...)) into real calls."),
@@ -32,6 +36,8 @@ TRICKS = [
      "Map write_file→create_file, bash→run_bash, file_path→path, … instead of failing."),
     ("auto_repair", "Output repair", "Escape auto-repair",
      "Unescape literal \\n in .py files that fail to compile (kept only if it then compiles)."),
+    ("workdir_prefix", "Output repair", "Workdir-prefix repair",
+     "A file path that starts with the workdir's own name (proj/app.py inside proj/) is taken relative to the workdir."),
     ("truncation_feedback", "Output repair", "Truncation feedback",
      "When output hits the token cap: 'write a skeleton, then append' instead of a generic nudge."),
     ("stall_feedback", "Output repair", "Stall feedback",
@@ -40,6 +46,8 @@ TRICKS = [
      "read_file turns xlsx, docx, pptx and pdf into text (rows numbered) instead of returning zip bytes."),
     ("env_hints", "Output repair", "Environment hints",
      "Explain exit 127, broken pytest plugins, interactive commands, missing arguments."),
+    ("debug_hint", "Output repair", "Crash → debugger hint",
+     "A native crash (segfault, abort, sanitizer report) in run_bash output gets a hint to rerun it under debug."),
     # ---- anti-loop
     ("dup_block", "Anti-loop", "Duplicate-call block",
      "Block an exact repeat of the previous call (same tool, same args)."),
@@ -76,6 +84,14 @@ TRICKS = [
      "Remind the model to tick the plan after 4 productive steps without an update."),
     ("wrap_up", "Finish gates", "Wrap-up summary",
      "If finish has no summary, ask the model for a short closing message."),
+    ("endgame", "Finish gates", "Endgame",
+     "In the last 10 steps, or once the timebox is up: skip the other finish gates so a finish isn't lost at the limit (the critic still runs). A critic near its step limit is told to give its verdict."),
+    ("critic_suspicion", "Finish gates", "Critic zero check",
+     "A critic PASS is sent back once when a value (score=, wave=, count=…) was 0 in every check that printed it."),
+    ("critic", "Finish gates", "Independent critic",
+     "Before accepting finish, a fresh read-only subagent runs checks on the changes; a grounded FAIL rejects finish. Off by default (costs a run)."),
+    ("critic_checklist", "Finish gates", "Critic requirement checklist",
+     "The critic gets the task as numbered requirements (R1, R2, …), checks each one, and sees the agent's claim last."),
     # ---- context
     ("compaction", "Context", "Tiered compaction",
      "60% truncate old tool output · 75% summarise · 90% rebuild (with task, plan, file list)."),
@@ -98,6 +114,44 @@ TRICKS = [
 # Longer plain-language explanations: the problem each trick solves, what it does, and what turning it off means.
 # Shown under the short description in /settings and by `/tricks <key>`.
 DETAILS = {
+    "endgame":
+        "A finish attempt near the end of a run can be rejected by a gate (for example the partial-read gate) "
+        "with no steps left to recover, so the run ends with nothing delivered and the critic never gets to "
+        "check the work. With this on, when 10 steps are left before the 200-step limit, or once the timebox "
+        "is up (with Timebox hard stop on), the model is told to finish now, and the fake-finish, test, "
+        "artifact, plan, self-check and partial-read gates stop rejecting. The independent critic, if it is on, "
+        "still checks the work. The critic gets its own endgame: 4 steps before its subagent step limit it is told "
+        "to stop investigating and give its verdict (an unexplained suspicious result counts as FAIL), and on its "
+        "last step any call becomes its finish, with its text as the verdict; if it still gave no verdict word after "
+        "running checks, one tool-less call over its transcript asks for the verdict. Without this, a critic that spent "
+        "its 40 steps reading code handed back no verdict, which counts as UNSURE and lets the finish through. "
+        "Off: every gate keeps applying to the very last step.",
+    "critic_checklist":
+        "Only matters when the independent critic is on. On a 2-hour C++ game build, the critic checked what the "
+        "agent claimed (\"make builds, make check passes\") and said PASS, while its own output showed score=0 on "
+        "every run of a game whose bot was supposed to shoot and clear waves, and the \"sanitizer\" build wasn't "
+        "instrumented. With this on, the task is split into numbered requirements (its bullet points, or its "
+        "sentences), the critic is told to run a check for each one and list R1, R2, … with the result in its "
+        "verdict, to treat suspicious output (all zeros, nothing changing, the same result for different inputs or "
+        "seeds) as a failure unless the task explains it, and to check how a claim was achieved (build flags, "
+        "what a test target really runs). The agent's claim moves to the end of the brief. A PASS that names "
+        "fewer than half of the requirements is sent back once for the full list. Off: the original brief.",
+    "critic_suspicion":
+        "Only matters when the independent critic is on. Telling the critic to treat suspicious output as a failure "
+        "was not enough: on the C++ game it printed `score=0` in 11 runs and still marked \"bot works\" as passed. "
+        "So the harness looks at the critic's own check outputs. When the critic says PASS and some name=number "
+        "value was 0 in every one of 3 or more outputs, its finish is sent back once listing those values and "
+        "asking whether the task allows that; if the task expects them to change, it should FAIL. Values where "
+        "zero is the good result (errors, failed, warnings, exit status, leaks, …) are ignored. Off: a PASS "
+        "goes through as written.",
+    "critic":
+        "The agent checking its own work at finish time mostly re-reads what it wrote and agrees with itself. "
+        "Research on agent harnesses found a separate critic with a fresh context does better: it gets only the "
+        "task and the diff, runs its own checks (edge cases, every item the task asks for) and returns a failing "
+        "command if it finds one. Finch runs that critic as a read-only subagent once the other finish gates "
+        "pass. Its verdict counts only when it ran something: a FAIL with no executed check is treated as "
+        "unsure and ignored. At most 2 rounds per turn, and a second round only after the agent changed files. "
+        "Off by default because each round is a full subagent run (minutes on a local model).",
     "flat_prefill":
         "Small models get confused by long tool lists, and every tool schema costs context. Finch sends a core "
         "set of tools and adds the file, code, web, memory or MCP groups only when the task's wording calls for "
@@ -138,6 +192,18 @@ DETAILS = {
         "If the task says \"timebox 40 minutes\" or \"within 1.5 hours\", Finch uses that as the time budget and "
         "warns the model at 50%, 75% and 90% of it. Off: only the timebox from /settings applies, and time "
         "phrases in the task are ignored.",
+    "continue_task":
+        "Each session remembers the text of its last real task. When you type just \"continue\" (or \"go on\", "
+        "\"keep going\", \"resume\", \"carry on\", \"proceed\"), the turn keeps that task. Otherwise the delivery "
+        "self-check would remind the model that the task was \"continue\", compaction would keep \"continue\" as "
+        "the verbatim task, and the critic would check the work against the word \"continue\". Off: a "
+        "continue turn's task is its own text.",
+    "timebox_stop":
+        "The timebox used to be advisory: the model was warned at 50%, 75% and 90%, then could carry on for as long "
+        "as it liked (one 2-hour run took 3h39m). With this on, when the time is up the model is told to finish now "
+        "with what it has, gets a few more model calls (Timebox grace on the General tab, 5 by default), and then the run stops (the session is saved; 'continue' "
+        "resumes). With Endgame on, those last finishes skip the usual finish gates. Off: the timebox only "
+        "paces the run. Also switchable on the General tab, next to Timebox.",
     "salvage":
         "Small models often write a tool call as text (JSON, a ```json block, <tool_call> tags, gemma's "
         "call:name{…} or a bare finish(summary=\"…\")) instead of making a real call. Finch recognises these and "
@@ -157,6 +223,10 @@ DETAILS = {
         "A common small-model mistake is writing Python with literal \\n sequences in place of real line breaks, "
         "so the file won't compile. When a .py file fails to compile, Finch unescapes it and keeps the fix only "
         "if the file then compiles. Off: the broken file stays as written.",
+    "workdir_prefix":
+        "Models sometimes repeat the working directory's name in a path: inside proj/ they write proj/app.py, "
+        "which creates proj/proj/app.py. When the first part of a relative file-tool path is the workdir's own "
+        "name and no such subdirectory exists, Finch drops it and tells the model. Off: the path is used as written.",
     "truncation_feedback":
         "When a reply hits the output-token cap (usually while writing a big file in one go), the call is lost. "
         "Finch tells the model exactly what to do: create a skeleton with create_file, then add to it with "
@@ -176,6 +246,12 @@ DETAILS = {
         "exit code 127 (command not found), a pytest crash caused by a broken plugin, a command that waits for "
         "keyboard input and hangs, or a tool call missing a required argument (with a correct example). Off: the "
         "model sees only the raw error.",
+    "debug_hint":
+        "A segfault or abort says nothing about where the program died, and small models tend to guess and "
+        "rewrite code. When run_bash output shows a native crash (exit 139/134, \"Segmentation fault\", "
+        "\"core dumped\", a sanitizer report), Finch adds a hint with the exact debug call to make: build with "
+        "-g -O0 and run it under gdb/lldb to see the crashing line, the backtrace and the variables. Only when "
+        "the debug tool is switched on. Off: the model sees only the raw crash.",
     "dup_block":
         "Calling the same tool with exactly the same arguments twice in a row almost always means the model is "
         "stuck. Finch refuses the repeat and tells the model it already has that result. Off: repeats run again, "
@@ -280,6 +356,8 @@ DETAILS = {
 }
 
 KEYS = [t[0] for t in TRICKS]
+# Tricks that cost a lot of model time stay off until the user (or a profile's tricks_on) turns them on.
+DEFAULT_OFF = {"critic"}
 BY_KEY = {t[0]: t for t in TRICKS}
 
 # Mingbird's ablation names -> trick keys

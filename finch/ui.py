@@ -5,6 +5,7 @@ import contextlib
 import difflib
 import json
 import os
+import re
 import time
 
 from rich.console import Console, Group
@@ -27,7 +28,7 @@ TOOL_LABEL = {
     "web_search": "WebSearch", "web_fetch": "Fetch", "web_search_multi": "WebSearch",
     "todo": "Update Todos", "finish": "Finish", "skills": "Skill", "enable_tools": "EnableTools",
     "memory_store": "Remember", "memory_recall": "Recall", "batch_tools": "Batch", "mcp_call": "MCP",
-    "delete_file": "Delete", "spawn_agent": "Agent",
+    "delete_file": "Delete", "spawn_agent": "Agent", "debug": "Debug", "critic": "Critic",
 }
 SPIN_WORDS = ("Thinking", "Pondering", "Working", "Reasoning", "Composing", "Considering", "Brewing",
               "Mulling", "Crafting", "Noodling")
@@ -51,6 +52,11 @@ def tool_arg_summary(name, a):
     if name == "run_python":
         first = str(a.get("code", "")).strip().splitlines()
         return short(first[0] if first else "", 70) + (f" (+{len(first) - 1} lines)" if len(first) > 1 else "")
+    if name == "debug":
+        bps = a.get("breakpoints") or []
+        bps = [bps] if isinstance(bps, str) else bps
+        return short(f"{a.get('target', '')} {a.get('args') or ''}".strip()
+                     + (f" · break {', '.join(map(str, bps))}" if bps else ""), 90)
     if name == "search_files":
         return f'"{a.get("pattern", "")}" in {a.get("path", ".")}'
     if name in ("web_search",):
@@ -63,7 +69,7 @@ def tool_arg_summary(name, a):
         return f"{a.get('action', 'list')} {a.get('name', '')}".strip()
     if name == "enable_tools":
         return ", ".join(map(str, a.get("tools") or []))
-    if name == "spawn_agent":
+    if name in ("spawn_agent", "critic"):
         return short(a.get("task", ""), 80)
     if name == "todo":
         return ""
@@ -217,7 +223,7 @@ class TerminalUI:
         line = Text.assemble((label, "tool"), (f"({summ})" if summ else "", ""))
         self._tool_line = line
         self._tool_t0 = time.time()
-        if name == "spawn_agent":
+        if name in ("spawn_agent", "critic"):
             self.bullet(line, "accent")      # header first: the subagent's own output follows, nested
         elif name not in ("todo", "finish", "enable_tools", "skills"):
             self.live = Live(self._pad(Spinner("dots", text=Text.assemble(line, ("  running…", "dim")),
@@ -234,7 +240,7 @@ class TerminalUI:
             return
         if name == "todo":
             return
-        if name == "spawn_agent":
+        if name in ("spawn_agent", "critic"):
             self._agent_result(res, error)
             return
         color = "err" if error and not blocked else ("warn" if blocked else "ok")
@@ -298,6 +304,16 @@ class TerminalUI:
             return Text(short(lines[-1] if lines else res, 200), style="dim")
         if name == "search_files":
             return Text(f"{len(lines)} matches" if res != "(no matches)" else "no matches", style="dim")
+        if name == "debug" and res.startswith("[debugger"):
+            stops = [ln.strip() for ln in lines if re.match(
+                r"^(Breakpoint \d+, |Program received signal|Post-mortem|\* thread #\d+.*stop reason|\[program )",
+                ln.strip())]
+            t = Text(f"{lines[0][1:-1]} · {len(stops)} stop event(s)", style="dim")
+            for ln in (stops if self.verbose else stops[:3]):
+                t.append("\n" + short(ln, 150), style="dim")
+            if self.verbose:
+                t.append("\n" + "\n".join(lines[1:80]), style="output")
+            return t
         limit = 400 if not self.verbose else 4000
         return Text(short(res, limit) if not self.verbose else res[:limit], style="err" if error else "dim")
 
@@ -435,7 +451,7 @@ class PlainUI(TerminalUI):
         summ = tool_arg_summary(name, args)
         self._tool_line = Text.assemble((label, "tool"), (f"({summ})" if summ else "", ""))
         self._tool_t0 = time.time()
-        if name == "spawn_agent":
+        if name in ("spawn_agent", "critic"):
             self.bullet(self._tool_line, "accent")
 
     def confirm(self, tool, target, action):
