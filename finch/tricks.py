@@ -44,6 +44,8 @@ TRICKS = [
      "A reply that goes silent mid-stream (a huge tool call) → 'write it in pieces' instead of an identical retry."),
     ("office_extract", "Output repair", "Office / PDF extraction",
      "read_file turns xlsx, docx, pptx and pdf into text (rows numbered) instead of returning zip bytes."),
+    ("vision_check", "Output repair", "Vision check",
+     "If the model doesn't report vision support, images aren't sent: you're warned and the model is told it can't see them."),
     ("env_hints", "Output repair", "Environment hints",
      "Explain exit 127, broken pytest plugins, interactive commands, missing arguments."),
     ("debug_hint", "Output repair", "Crash → debugger hint",
@@ -241,6 +243,12 @@ DETAILS = {
         "Office files are zip archives, so reading them as text gives the model garbage. read_file turns xlsx "
         "(numbered rows), docx, pptx and pdf into plain text, cached until the file changes. Off: read_file "
         "returns the raw contents and the model has to write its own parser.",
+    "vision_check":
+        "A model without vision support ignores attached images and often describes one anyway, making it up "
+        "from the filename. When Ollama's capabilities for the model don't include vision, an @image mention is "
+        "not sent (you get a warning and the model is told it can't see it) and read_file on an image returns "
+        "a note saying so instead of attaching it. Unknown capabilities (OpenAI-compatible servers) count as "
+        "vision-capable. Off: images are always sent.",
     "env_hints":
         "Raw errors don't tell a small model what to do next. Finch adds a short explanation to common failures: "
         "exit code 127 (command not found), a pytest crash caused by a broken plugin, a command that waits for "

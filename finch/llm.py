@@ -9,6 +9,7 @@ Tricks carried over from Mingbird:
   when the tags are torn across stream chunks.
 - one request per turn (no double POST), streaming callbacks for content/thinking.
 """
+import base64
 import json
 import re
 import socket
@@ -287,9 +288,19 @@ class OpenAIBackend:
 
     @staticmethod
     def _to_openai(messages):
-        out, pending_ids = [], []
+        out, pending_ids, tool_imgs = [], [], []
+
+        def flush_tool_imgs():
+            # tool content must be text, so a tool run's images follow it as one user message
+            if tool_imgs:
+                out.append({"role": "user", "content": _image_parts(
+                    "[images returned by the tool calls above]", tool_imgs)})
+                tool_imgs.clear()
+
         for m in messages:
             role = m.get("role")
+            if role != "tool":
+                flush_tool_imgs()
             if role == "assistant" and m.get("tool_calls"):
                 tcs = []
                 for i, tc in enumerate(m["tool_calls"]):
@@ -304,15 +315,13 @@ class OpenAIBackend:
             elif role == "tool":
                 tid = pending_ids.pop(0) if pending_ids else "call_orphan"
                 out.append({"role": "tool", "tool_call_id": tid, "content": m.get("content", "")})
+                tool_imgs.extend(m.get("images") or [])
             else:
                 mm = {"role": role, "content": m.get("content", "")}
                 if m.get("images"):
-                    parts = [{"type": "text", "text": mm["content"]}]
-                    for b in m["images"]:
-                        parts.append({"type": "image_url",
-                                      "image_url": {"url": "data:image/png;base64," + b}})
-                    mm["content"] = parts
+                    mm["content"] = _image_parts(mm["content"], m["images"])
                 out.append(mm)
+        flush_tool_imgs()
         return out
 
     def chat(self, model, messages, tools=None, stream=True, on_token=None, on_think=None,
@@ -407,6 +416,31 @@ class OpenAIBackend:
         return {"message": msg, "prompt_eval_count": usage.get("prompt_tokens"),
                 "eval_count": usage.get("completion_tokens"),
                 "done_reason": "length" if finish == "length" else finish}
+
+
+_MAGIC = ((b"\x89PNG", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF8", "image/gif"),
+          (b"BM", "image/bmp"))
+
+
+def _image_mime(b64):
+    """MIME type from the image's magic bytes, so a jpeg isn't sent as data:image/png."""
+    try:
+        head = base64.b64decode(b64[:24])
+    except ValueError:
+        return "image/png"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    for sig, mime in _MAGIC:
+        if head.startswith(sig):
+            return mime
+    return "image/png"
+
+
+def _image_parts(text, images):
+    parts = [{"type": "text", "text": text}]
+    for b in images:
+        parts.append({"type": "image_url", "image_url": {"url": f"data:{_image_mime(b)};base64,{b}"}})
+    return parts
 
 
 def make_backend(settings):

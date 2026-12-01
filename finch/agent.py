@@ -365,6 +365,12 @@ class Agent:
         self.ui.notice(f"context compacted (L{level}: {len(messages)} → {len(out)} messages){reason}", "info")
         return out
 
+    def _vision(self):
+        """True/False from the backend's reported capabilities, None when it reports none."""
+        mi = self.llm.show(self.session.model) if hasattr(self.llm, "show") else {}
+        caps = (mi or {}).get("capabilities")
+        return ("vision" in caps) if caps else None
+
     # ---------------- main entry ----------------
     def run_turn(self, user_text, images=None, cancel=None):
         """One user message -> agent works until finish / answer / interrupt."""
@@ -380,8 +386,14 @@ class Agent:
         if not sess.title:
             sess.title = user_text.strip().splitlines()[0][:70] if user_text.strip() else "(untitled)"
         um = {"role": "user", "content": user_text}
+        self.tb.vision = self._vision()
         if images:
-            um["images"] = list(images)
+            if self.tb.vision is False and self.s.on("vision_check"):
+                self.ui.notice(f"{sess.model} has no vision support; {len(images)} image(s) not sent", "warn")
+                um["content"] += (f"\n\n[harness] {len(images)} attached image(s) were not sent because this model "
+                                  "has no vision support. Say you can't see them; don't describe them.")
+            else:
+                um["images"] = list(images)
         msgs.append(um)
         has_prog = H.has_task_progress(msgs)
         qa = (self.force_mode == "chat") or (self.force_mode != "task" and self.s.on("qa_layering")

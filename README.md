@@ -122,7 +122,7 @@ Scheduled jobs from the shell: `finch schedule add|list|run|pause|resume|rm|log|
 | …resume a task | **"continue" keeps the task**: each session saves its last real task; a bare `continue` / `keep going` / `resume` carries it on, so routing, the delivery self-check, compaction and the critic all see the real task rather than the word "continue" (trick `continue_task`). | `agent.run_turn`, `heuristics.is_continuation` |
 | …manage wall-clock time | Timebox pacing nudges at 50/75/90%. **Hard stop**: when the time is up the model is told to finish, gets the **Timebox grace** steps, 5 by default (the last one offers only `finish`; a plain-text reply or any other tool call there counts as the finish attempt, so the critic still checks it), then the run stops and the session is saved. Settings on the General tab: Timebox (saved, any length; Enter for a custom value like `150` or `2.5h`), Timebox grace, Timebox hard stop (same switch as the `timebox_stop` trick). Env: `FINCH_TIMEBOX`, `FINCH_TIMEBOX_GRACE`. | `heuristics.budget_nudge`, `agent._limits` |
 | …read office files | `read_file` extracts text from **.xlsx / .xlsm / .docx / .pptx** with the standard library (spreadsheets come back as numbered rows with dates formatted, one `## Sheet:` block per sheet) and from **.pdf** via `pypdf` or `pdftotext` if either is installed (otherwise it says how to get one). Old .xls/.doc/.ppt get a LibreOffice conversion hint. A script that dies on `import openpyxl/pandas/docx…` is told to use `read_file` instead. | `docs.py`, `tools.ToolBox.t_read_file` |
-| …see | `read_file` on an image attaches it to the next request (vision models); `@image.png` in the prompt too. | `tools._read_image` |
+| …see | `read_file` on an image attaches it to the next request (vision models); `@image.png` in the prompt too. If Ollama says the model has no vision support, the image isn't sent: you get a warning and the model is told it can't see it (trick `vision_check`). Works on both backends: the OpenAI-compatible one moves tool-result images into a user message (tool content must be text) and labels each with its real MIME type. | `tools._read_image`, `llm._to_openai` |
 | (engines) | Ollama native (thinking tri-state, top-level `think`/`keep_alive`, 400-retry without `think`) or any OpenAI-compatible server (`"backend": "openai"` in config). Inline `<think>` tags are split out of content, even when torn across stream chunks. | `llm.py` |
 | (small-model protocol) | ≤4B models: edit_file disabled up front, bash output trimmed to the tail, shell-vs-python teaching hint. | `agent.run_turn` |
 | (extensibility) | Skills (`.finch/skills/`, `~/.finch/skills/`, built-in), MCP stdio servers in `~/.finch/mcp.json` exposed as flat `server.tool` tools, long-term memory, `FINCH.md` project notes. | `tools.py`, `mcp.py` |
@@ -219,7 +219,7 @@ status bar shows the next or running job.
 
 ## Toggleable tricks
 
-Every mechanism in the table above is a named **trick** (`finch/tricks.py`, 49 of them in 6 groups) that
+Every mechanism in the table above is a named **trick** (`finch/tricks.py`, 50 of them in 6 groups) that
 can be switched on or off. All are on by default except `critic`. Use the Tricks tab in `/settings`, `/tricks <key> off`, `"tricks": {"crawl_guard": false}`
 in config.json, or `FINCH_ABLATION=key1,key2` (Mingbird's ablation names `finish_gate`, `anti_loop` and
 `flat_prefill` are accepted as aliases). "Disable all tricks" gives you a plain agent loop for comparison.

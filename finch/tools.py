@@ -739,6 +739,7 @@ class ToolBox:
         self.todo = []
         self.small_model = False
         self.pending_images = []
+        self.vision = None      # True/False from the model's capabilities, None = unknown
         self.spawner = None     # set by a top-level Agent; None in a subagent (no grandchildren)
 
     def set_workdir(self, workdir):
@@ -931,6 +932,9 @@ class ToolBox:
         return out
 
     def _read_image(self, path, real):
+        if self.vision is False and self.s.on("vision_check"):
+            return (f"[image not attached: {path}]: the current model has no vision support. Tell the user you "
+                    f"can't see images; don't guess what it shows.")
         size = os.path.getsize(real)
         if size > IMG_MAX:
             return f"[image too large: {path} ({size // 1048576} MB, limit 20 MB)]"

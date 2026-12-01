@@ -1150,3 +1150,25 @@ critic step-limit endgame, zero detection, zero send-back on and off, last word.
   look at every requirement, but "first to 7" and "matches = finished matches" were never compared with the output.
   An idea, not built: a plausibility rider for the critic ("compare every number your checks print with the limits the
   task states").
+
+## Follow-up: images on the OpenAI-compatible backend (2026-11-30)
+
+- Bug: `OpenAIBackend._to_openai` dropped `images` from `tool` messages, so an image the model loaded with `read_file`
+  never reached an OpenAI-compatible server (only `@image` mentions in user messages did). Every image was also sent
+  as `data:image/png`, including JPEGs.
+- Fix: the OpenAI spec only allows text in tool messages, so a run of tool results is now followed by one synthetic
+  user message ("[images returned by the tool calls above]") that carries their images. It goes after the whole run
+  because the tool results must directly follow the assistant's `tool_calls`. `_image_mime` reads the magic bytes
+  (png/jpeg/gif/webp/bmp, falls back to png). Ollama native was already fine: it accepts `images` on any role.
+- Verified: unit test `test_openai_backend_keeps_tool_images_and_sniffs_mime`, plus a live run with qwen3.6 through
+  Ollama's own `/v1` endpoint (`"backend": "openai"`). The model called `read_file` on a JPEG of a purple triangle and
+  "7319" and named both.
+- New trick `vision_check` (Output repair, on by default; 50 tricks now). `Agent._vision()` reads the capabilities
+  from `/api/show` at the start of each turn and stores them in `tb.vision` (True/False/None). If False: an `@image`
+  isn't sent, you get a "⚑ <model> has no vision support" warning and the model gets a `[harness]` note, and
+  `read_file` on an image returns "[image not attached …]" instead of queueing it. None (the OpenAI backend reports
+  no capabilities) counts as capable, so nothing is blocked on a guess. Why block instead of only warning: a text
+  model sent an image ignores it and describes something plausible anyway.
+- Verified live: llama3.1:8b (no vision) got the warning on `@a.jpg` and the note from `read_file`. It said it
+  couldn't see images and made up no number (on the read_file path it then tried to pip install pytesseract, which
+  the repeat guard cut off). The control, qwen3.6 on native Ollama, still got the image and answered 7319.

@@ -2459,3 +2459,57 @@ def test_critic_without_verdict_after_checks_gets_a_last_word(tmp_path):
     a.run_turn("Write t.py, a game whose score goes up.")
     notes = "\n".join(m["content"] for m in a.session.messages if m.get("role") == "user")
     assert "independent check of your work failed" in notes and "printed score=0" in notes
+
+
+def test_openai_backend_keeps_tool_images_and_sniffs_mime():
+    import base64
+    from finch.llm import OpenAIBackend
+    jpg = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\0" * 20).decode()
+    png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\0" * 20).decode()
+    msgs = [
+        {"role": "user", "content": "look", "images": [png]},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "read_file", "arguments": {"path": "a.jpg"}}},
+            {"function": {"name": "read_file", "arguments": {"path": "b.txt"}}}]},
+        {"role": "tool", "content": "[image attached: a.jpg]", "images": [jpg]},
+        {"role": "tool", "content": "hello"},
+        {"role": "assistant", "content": "done"},
+    ]
+    out = OpenAIBackend._to_openai(msgs)
+    assert [m["role"] for m in out] == ["user", "assistant", "tool", "tool", "user", "assistant"]
+    assert out[0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert all(isinstance(m["content"], str) for m in out if m["role"] == "tool")
+    assert out[4]["content"][1]["image_url"]["url"] == "data:image/jpeg;base64," + jpg
+    # a trailing tool run (the usual case mid-turn) still gets its images
+    tail = OpenAIBackend._to_openai(msgs[1:4])
+    assert tail[-1]["role"] == "user" and "image/jpeg" in tail[-1]["content"][1]["image_url"]["url"]
+
+
+def _png_b64():
+    import base64
+    return base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\0" * 20).decode()
+
+
+@pytest.mark.parametrize("caps,sent", [(["completion", "tools"], False), (["completion", "vision"], True), ([], True)])
+def test_vision_check_mention(tmp_path, caps, sent):
+    a, llm = make_agent(tmp_path, [("finish", {"summary": "ok"})])
+    llm.show = lambda m: {"capabilities": caps}
+    a.force_mode = "chat"
+    a.run_turn("what is in this picture?", images=[_png_b64()])
+    um = next(m for m in llm.calls[0] if m["role"] == "user")
+    assert bool(um.get("images")) is sent
+    assert ("no vision support" in um["content"]) is (not sent)
+
+
+def test_vision_check_read_file(tmp_path):
+    import base64
+    (tmp_path / "a.png").write_bytes(base64.b64decode(_png_b64()))
+    s = settings()
+    tb = T.ToolBox(s, Gate(s), str(tmp_path))
+    tb.vision = False
+    assert "no vision support" in tb._read_image("a.png", str(tmp_path / "a.png")) and not tb.pending_images
+    s.tricks = {"vision_check": False}
+    assert tb._read_image("a.png", str(tmp_path / "a.png")).startswith("[image attached") and tb.pending_images
+    tb.pending_images, tb.vision = [], None
+    s.tricks = {}
+    assert tb._read_image("a.png", str(tmp_path / "a.png")).startswith("[image attached")
