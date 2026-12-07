@@ -56,6 +56,24 @@ py -m venv .venv; .venv\Scripts\pip install -e .
 .venv\Scripts\finch -m gemma4:12b          # Ollama for Windows listens on 127.0.0.1:11434 by default
 ```
 
+### Where Finch looks for the model server
+
+By default Finch talks to Ollama at `$OLLAMA_HOST`, or `http://127.0.0.1:11434` if that's unset. To use another
+machine or another kind of server:
+
+- **In the REPL:** `/server` opens a picker (Ollama or OpenAI-compatible), then asks for the address. You can also type it
+  directly: `/server gpu-box:11434` (address for the current engine), `/server openai http://127.0.0.1:8080/v1`
+  (llama.cpp, LM Studio, vLLM, or Ollama's own `/v1`), `/server ollama` (back to Ollama). The same row is under
+  **/settings › General › Model server**. Finch checks the server straight away and tells you how many models it found.
+  The address is saved, and from then on it beats `$OLLAMA_HOST`.
+- **For one run:** `--host <addr>` (with `--backend openai` it is the base URL), `--backend ollama|openai`,
+  `--base-url <url>`.
+- **From the environment:** `FINCH_HOST` (Ollama address, always wins), `FINCH_BACKEND`, `FINCH_BASE_URL`.
+  `OLLAMA_HOST` is used only until you pick a server with `/server`.
+
+Bare addresses are fine: `gpu-box` becomes `http://gpu-box:11434`. A bind address like `0.0.0.0` is rewritten to
+`127.0.0.1`.
+
 ### Standalone executable (no Python needed)
 
 One script per OS bundles Finch, Python and its dependencies into a single file with PyInstaller:
@@ -110,6 +128,7 @@ Scheduled jobs from the shell: `finch schedule add|list|run|pause|resume|rm|log|
 | `/tools` | interactive tool toggles (Tools tab) · `/tools list` · `/tools run_bash off` · `/tools <mcp server> off` · `/tools all on` |
 | `/skills` | interactive skill toggles (Skills tab) · `/skills list` · `/skills bug_fix off` · `/skills all off` · `/skills new <name>` · `/skills import <file>` · `/skills edit [name]` · `/skills rm [name]` |
 | `/model [name]` | pick or switch model (shows size + tools/thinking/vision capabilities) |
+| `/server` | where the model server is (picker + address) · `/server <url>` · `/server ollama\|openai [url]` (also `/host`) |
 | `/think on\|off\|auto` | thinking tri-state (`auto` = don't send the field; model default) |
 | `/ctx 64k` | context window (`num_ctx`) |
 | `/mode auto\|task\|chat` | override Q&A/task routing |
@@ -466,7 +485,7 @@ keys: `tools_on`, `skills_on`, `skills_hide`, `tricks_on` (lists of names to swi
 ```json
 {"model": "gemma4:12b", "num_ctx": 32768, "think": null, "host": "http://127.0.0.1:11434", "theme": "claude",
  "tricks": {"self_check": false}, "tools_off": ["web_fetch"], "skills_off": [],
- "backend": "ollama", "openai_base_url": "http://127.0.0.1:1234/v1",
+ "backend": "ollama", "openai_base_url": "http://127.0.0.1:1234/v1", "server_pinned": false,
  "num_predict": 8192, "keep_alive": "30m", "bash_timeout": 120, "stream_timeout": 900}
 ```
 
@@ -477,7 +496,7 @@ and the model is told to write the file in parts (the `stall_feedback` trick). I
 The old `api_timeout` key (240 s, which caused random `stream error: timed out` on big writes) is read as a
 minimum for `stream_timeout` and otherwise ignored.
 
-Env overrides: `OLLAMA_HOST`, `FINCH_SOUL`, `FINCH_MODEL`, `FINCH_CTX`, `FINCH_THINK`, `FINCH_TEMP`, `FINCH_OFFLINE=1`,
+Env overrides: `OLLAMA_HOST` (ignored once `/server` has set `server_pinned`), `FINCH_HOST`, `FINCH_BACKEND`, `FINCH_BASE_URL`, `FINCH_SOUL`, `FINCH_MODEL`, `FINCH_CTX`, `FINCH_THINK`, `FINCH_TEMP`, `FINCH_OFFLINE=1`,
 `FINCH_THEME`, `FINCH_UNSAFE=1`, `FINCH_ALLOW_ENV_MUTATION=1`, `FINCH_OLLAMA_RESTART_CMD`, `FINCH_HOME`, `FINCH_SHELL`,
 `FINCH_ABLATION=<trick keys or Mingbird ablation names>` (for experiments).
 

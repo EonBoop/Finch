@@ -29,6 +29,7 @@ COMMANDS = {
     "/tricks": "toggle harness tricks (interactive), /tricks list, /tricks crawl_guard (explain) or /tricks crawl_guard off",
     "/schedule": "scheduled jobs (interactive) · /schedule <when> <task> · list · new · run · pause · resume · rm · log",
     "/model": "list models or switch: /model gemma4:12b",
+    "/server": "model server (interactive) · /server <url> · /server ollama|openai [url]",
     "/think": "thinking: /think on | off | auto",
     "/ctx": "context window: /ctx 65536",
     "/mode": "force routing: /mode auto | task | chat",
@@ -90,8 +91,15 @@ class App:
                 config.apply_profile(self.s, config.load_profile(args.profile))
             except ValueError as e:
                 sys.exit(f"finch: {e}")
+        if args.backend:
+            self.s.backend = args.backend
+        if args.base_url:
+            self.s.openai_base_url = config.normalize_base_url(args.base_url)
         if args.host:
-            self.s.host = config.normalize_host(args.host)
+            if self.s.backend == "openai" and not args.base_url:
+                self.s.openai_base_url = config.normalize_base_url(args.host)
+            else:
+                self.s.host = config.normalize_host(args.host)
         if args.model:
             self.s.model = args.model
         if args.ctx:
@@ -135,7 +143,8 @@ class App:
         try:
             models = self.backend.list_models()
         except Exception as e:
-            self.ui.notice(f"cannot reach the model server at {self.backend.host}: {e}", "error")
+            self.ui.notice(f"cannot reach the model server at {self.backend.host}", "error")
+            self.console.print(Text(f"  {e}\n  change it with /server <url> (or --host / --backend)", style="dim"))
             return False
         if self.s.model and self.s.model in models:
             self.agent.session.model = self.s.model
@@ -185,6 +194,49 @@ class App:
         if "tools" not in (info.get("capabilities") or ["tools"]):
             self.ui.notice(f"{m} does not advertise tool support; Finch will salvage text-format calls", "warn")
         self.ui.notice(f"model set to {m}", "ok")
+
+    def set_server(self, url=None, backend=None):
+        """Switch the model server live, save it, and probe it. Raises ValueError. Returns (ok, message)."""
+        s = self.s
+        config.set_server(s, url, backend)
+        self.backend = self.agent.llm = make_backend(s)
+        config.save_settings(s)
+        try:
+            models = self.backend.list_models()
+        except Exception as e:
+            return False, f"saved, but {s.backend} @ {self.backend.host} is not answering: {e}"
+        msg = f"model server: {s.backend} @ {self.backend.host} · {len(models)} model(s)"
+        if s.model and models and s.model not in models:
+            msg += f" · '{s.model}' is not there, pick one with /model"
+        return True, msg
+
+    def server_command(self, arg):
+        """/server [ollama|openai] [url]; no arguments opens a picker, then asks for the address."""
+        from . import settings_menu as SM
+        ui, s = self.ui, self.s
+        words = arg.split()
+        backend = words.pop(0).lower() if words and words[0].lower() in config.BACKENDS else None
+        url = words[0] if words else None
+        if words[1:]:
+            ui.notice("usage: /server [ollama|openai] [url]", "warn")
+            return
+        if not arg:
+            pick = SM.server_prompt(self)
+            if pick is None:
+                return
+            backend, url = pick
+        try:
+            ok, msg = self.set_server(url, backend)
+        except ValueError as e:
+            ui.notice(str(e), "error")
+            return
+        if ok:
+            ui.notice(msg, "ok")
+        else:
+            ui.notice("model server saved but not answering", "warn")
+            self.console.print(Text("  " + msg, style="dim"))
+        if os.environ.get("FINCH_HOST"):
+            self.console.print(Text("  note: FINCH_HOST is set and replaces the Ollama address at every start", style="dim"))
 
     def load_profile(self, name):
         """Apply a saved profile live and make it the current config. Raises ValueError."""
@@ -602,6 +654,8 @@ class App:
             config.save_settings(s)
             ui.notice(f"behaviour-tiering ring {'BYPASSED' if s.unsafe else 'active'} (hard rings always stay on)",
                       "warn" if s.unsafe else "ok")
+        elif cmd in ("/server", "/host"):
+            self.server_command(arg)
         elif cmd == "/verbose":
             s.verbose = not s.verbose
             self.ui.verbose = s.verbose
@@ -942,7 +996,10 @@ def main(argv=None):
     ap.add_argument("-p", "--print", metavar="TASK", help="run one task headless and exit")
     ap.add_argument("-m", "--model")
     ap.add_argument("-C", "--cwd", help="working directory (default: current)")
-    ap.add_argument("--host", help="Ollama host (default: $OLLAMA_HOST)")
+    ap.add_argument("--host", help="model server address for this run (Ollama default: $OLLAMA_HOST; "
+                    "with --backend openai it is the base URL)")
+    ap.add_argument("--backend", choices=["ollama", "openai"], help="model server type for this run")
+    ap.add_argument("--base-url", help="OpenAI-compatible base URL for this run, e.g. http://127.0.0.1:8080/v1")
     ap.add_argument("--ctx", type=int, help="context window (num_ctx)")
     ap.add_argument("--think", choices=["on", "off", "auto"])
     ap.add_argument("--timebox", help="time budget per task for this run, e.g. 40m, 1.5h, off (default: saved setting)")

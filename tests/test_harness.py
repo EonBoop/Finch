@@ -46,6 +46,49 @@ def test_normalize_host():
     assert config.normalize_host("http://gpu-box:8080") == "http://gpu-box:8080"
 
 
+def test_normalize_base_url():
+    assert config.normalize_base_url("localhost:1234/v1/") == "http://localhost:1234/v1"
+    assert config.normalize_base_url("0.0.0.0:8080/v1") == "http://127.0.0.1:8080/v1"
+    assert config.normalize_base_url("https://box/v1") == "https://box/v1"
+    assert config.normalize_base_url("") == "http://127.0.0.1:1234/v1"
+
+
+def test_set_server_switches_and_pins():
+    s = settings()
+    assert config.set_server(s, "gpu-box") == "http://gpu-box:11434" and s.server_pinned
+    assert config.set_server(s, "gpu-box:8080/v1", "openai") == "http://gpu-box:8080/v1"
+    assert s.backend == "openai" and s.host == "http://gpu-box:11434"
+    with pytest.raises(ValueError):
+        config.set_server(s, backend="nope")
+
+
+def test_pinned_server_beats_ollama_host(monkeypatch):
+    monkeypatch.setenv("OLLAMA_HOST", "0.0.0.0:11434")
+    monkeypatch.delenv("FINCH_HOST", raising=False)
+    assert config.load_settings().host == "http://127.0.0.1:11434"      # unpinned: env wins
+    s = config.load_settings()
+    config.set_server(s, "gpu-box:9999")
+    config.save_settings(s)
+    assert config.load_settings().host == "http://gpu-box:9999"         # pinned: saved address wins
+    monkeypatch.setenv("FINCH_HOST", "other:1")
+    assert config.load_settings().host == "http://other:1"              # FINCH_HOST always wins
+
+
+def test_server_command_switches_backend_live(tmp_path):
+    from types import SimpleNamespace
+    from finch import cli
+    s = settings()
+    notes = []
+    app = SimpleNamespace(s=s, agent=SimpleNamespace(llm=None), backend=None, console=SimpleNamespace(print=lambda *a: None),
+                          ui=SimpleNamespace(notice=lambda m, k="info": notes.append((k, m))))
+    app.set_server = lambda url=None, backend=None: cli.App.set_server(app, url, backend)
+    cli.App.server_command(app, "openai 127.0.0.1:9/v1")
+    assert s.backend == "openai" and app.backend.host == "http://127.0.0.1:9/v1" and app.agent.llm is app.backend
+    assert notes[-1][0] == "warn"                       # nothing listens on port 9
+    cli.App.server_command(app, "ollama a b")
+    assert "usage" in notes[-1][1] and s.backend == "openai"
+
+
 def test_model_params():
     assert model_params_b("gemma4:e2b") == 2.0
     assert model_params_b("qwen3.5:4b") == 4.0

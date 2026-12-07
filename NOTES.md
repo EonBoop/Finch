@@ -1261,3 +1261,25 @@ missing. It only answered "Invalid Parameter" because the arguments weren't a dr
 Windows any `convert` under `%SystemRoot%` is rejected. `shoot_command` uses `osutil.IS_WIN` in place of `os.name`. The
 downscale test builds its images through the helper. The X11 window-capture test skips on Windows, where the tool
 correctly reports that capture needs X11. Windows suite: 280 passed, 5 skipped (it had 2 failures).
+
+## Follow-up: choose the model server from inside Finch (2026-12-07)
+
+You could set the server address only in `config.json`, with `OLLAMA_HOST` or with `--host`, and `OLLAMA_HOST` always
+beat the config. On this WSL setup `OLLAMA_HOST` is exported, so a saved address could never take effect. What changed:
+
+- `/server` (alias `/host`): with no arguments it opens a picker (Ollama / OpenAI-compatible), then asks for the address,
+  following the picker convention. Direct forms are `/server <url>` and `/server ollama|openai [url]`. It is also a row
+  on Settings › General ("Model server"), which handles it as a `server` request outside the Application, like the other
+  sub-dialogs. `App.set_server` rebuilds the backend live (`self.backend = self.agent.llm`), saves it, and lists models
+  to show whether the server answers. An unreachable address is still saved, with a warning.
+- `config.set_server` sets `server_pinned`, a persisted setting. When it is set, `load_settings` ignores `OLLAMA_HOST`.
+  That variable is often Ollama's own *bind* setting, so a deliberate choice inside Finch should beat it.
+  `FINCH_HOST` always wins, as an escape hatch. New env vars: `FINCH_BACKEND` and `FINCH_BASE_URL`.
+- `normalize_base_url` does for the OpenAI URL what `normalize_host` does for Ollama: adds the scheme, drops the trailing
+  slash, and maps 0.0.0.0 to loopback.
+- CLI: `--backend` and `--base-url` are new. `--host` sets the base URL when the backend is openai.
+- The unreachable-server error is now a short notice, plus a dim line that names `/server`.
+
+Verified: pty walkthrough of `/server` (picker, address prompt, unreachable warning, direct form, `/status`) and of the
+Settings row. With qwen3.6, headless tasks succeeded with a pinned config while `OLLAMA_HOST` pointed at a dead port, and
+with `--backend openai --host 0.0.0.0:11434/v1` (Ollama's OpenAI endpoint). 289 tests.

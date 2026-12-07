@@ -91,6 +91,10 @@ class SettingsMenu:
             Item("_nav_prof", "Profiles", "nav", self._prof_summary, target=PROFILES,
                  desc="Save all these settings under a name and switch between them. Enter to open (or press 8)."),
             Item("_h_general", "General", "header", lambda: None),
+            Item("_server", "Model server", "action", lambda: f"{s.backend} @ {config.server_url(s)}",
+                 lambda v: self.application.exit(result="server"),
+                 desc="Where Finch looks for the model: Ollama, or any OpenAI-compatible server (llama.cpp, LM Studio, "
+                      "vLLM). Enter to change. Saved, and beats $OLLAMA_HOST from then on. Same as /server."),
             Item("model", "Model", "choice", lambda: s.model, set_model, self.models,
                  "Model used for new turns. ←/→ to cycle through installed models."),
             Item("think", "Thinking", "choice", lambda: s.think, lambda v: setattr(s, "think", v),
@@ -682,6 +686,18 @@ class SettingsMenu:
             if res == "skill":
                 self.flash = skill_action(self.app, self.skill_request)
                 continue
+            if res == "server":
+                pick = server_prompt(self.app)
+                if pick:
+                    try:
+                        self.flash = self.app.set_server(pick[1], pick[0])[1]
+                    except ValueError as e:
+                        self.flash = str(e)
+                    try:
+                        self.models = self.app.backend.list_models()
+                    except Exception:
+                        self.models = [self.s.model] if self.s.model else []
+                continue
             if res == "sysprompt":
                 self.flash = edit_system_prompt(self.app)
                 continue
@@ -977,6 +993,21 @@ def choose(app, title, options, hint="↑↓ move · enter select · esc cancel"
         full_screen=False, erase_when_done=True)
     application.ttimeoutlen = 0.05
     return application.run()
+
+
+def server_prompt(app):
+    """Pick the server type, then type its address. -> (backend, url) or None if cancelled."""
+    s = app.s
+    backend = choose(app, f"Model server · now {s.backend} @ {config.server_url(s)}", [
+        ("ollama", f"Ollama                  {s.host}"),
+        ("openai", f"OpenAI-compatible       {s.openai_base_url}   (llama.cpp, LM Studio, vLLM…)")])
+    if backend is None:
+        return None
+    cur = s.openai_base_url if backend == "openai" else s.host
+    try:
+        return backend, _ask(app, f"{backend} server address", default=cur) or cur
+    except (EOFError, KeyboardInterrupt):
+        return None
 
 
 def _ask(app, label, default="", validator=None, toolbar=None):

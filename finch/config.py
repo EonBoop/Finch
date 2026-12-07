@@ -1,7 +1,8 @@
 """Settings: defaults < ~/.finch/config.json < environment variables < CLI flags.
 
 Nothing machine-specific is hardcoded. The Ollama endpoint comes from OLLAMA_HOST
-(bind addresses such as 0.0.0.0 are rewritten to loopback for the client side).
+(bind addresses such as 0.0.0.0 are rewritten to loopback for the client side), unless the user
+picked a server with /server (server_pinned), which then beats OLLAMA_HOST. FINCH_HOST always wins.
 """
 import copy
 import json
@@ -42,6 +43,44 @@ def normalize_host(raw):
     return f"{scheme}://{host}:{port}"
 
 
+def normalize_base_url(raw):
+    """OpenAI-compatible base URL: add a scheme, drop the trailing slash ('localhost:1234/v1' -> 'http://localhost:1234/v1')."""
+    u = (raw or "").strip().strip('"').strip("'").rstrip("/")
+    if not u:
+        return "http://127.0.0.1:1234/v1"
+    if "://" not in u:
+        u = "http://" + u
+    scheme, rest = u.split("://", 1)
+    hostport, _, path = rest.partition("/")
+    host = hostport.rsplit(":", 1)[0] if ":" in hostport.rsplit("]", 1)[-1] else hostport
+    if host in ("0.0.0.0", "[::]"):
+        hostport = "127.0.0.1" + hostport[len(host):]
+    return f"{scheme}://{hostport}" + (f"/{path}" if path else "")
+
+
+def server_url(s):
+    """Address of the model server the active backend talks to."""
+    return s.openai_base_url if s.backend == "openai" else s.host
+
+
+def set_server(s, url=None, backend=None):
+    """Point the settings at a model server. Pins it so OLLAMA_HOST no longer overrides it at startup."""
+    if backend:
+        if backend not in BACKENDS:
+            raise ValueError(f"unknown engine '{backend}' (use {' or '.join(BACKENDS)})")
+        s.backend = backend
+    if url:
+        if s.backend == "openai":
+            s.openai_base_url = normalize_base_url(url)
+        else:
+            s.host = normalize_host(url)
+    s.server_pinned = True
+    return server_url(s)
+
+
+BACKENDS = ("ollama", "openai")
+
+
 def _tri(raw):
     """'1'/'on'/'true' -> True, '0'/'off'/'false' -> False, unset/'auto' -> None."""
     if raw is None:
@@ -68,6 +107,7 @@ class Settings:
     backend: str = "ollama"            # ollama | openai  (any OpenAI-compatible local server)
     openai_base_url: str = "http://127.0.0.1:1234/v1"
     openai_api_key: str = ""
+    server_pinned: bool = False        # set by /server: the saved address beats OLLAMA_HOST
     model: str = ""
     num_ctx: int = 32768
     num_predict: int = 8192            # per-call output cap (a cap, not a target)
@@ -144,9 +184,16 @@ def load_settings():
     except Exception:
         pass
     env = os.environ
-    if env.get("OLLAMA_HOST"):
+    if env.get("FINCH_HOST"):
+        s.host = env["FINCH_HOST"]
+    elif env.get("OLLAMA_HOST") and not s.server_pinned:
         s.host = env["OLLAMA_HOST"]
     s.host = normalize_host(s.host)
+    if env.get("FINCH_BACKEND") in BACKENDS:
+        s.backend = env["FINCH_BACKEND"]
+    if env.get("FINCH_BASE_URL"):
+        s.openai_base_url = env["FINCH_BASE_URL"]
+    s.openai_base_url = normalize_base_url(s.openai_base_url)
     if env.get("FINCH_MODEL"):
         s.model = env["FINCH_MODEL"]
     if env.get("FINCH_CTX"):
@@ -190,7 +237,7 @@ def load_settings():
     return s
 
 
-PERSISTED = ("model", "num_ctx", "num_predict", "think", "offline", "host", "backend", "openai_base_url",
+PERSISTED = ("model", "num_ctx", "num_predict", "think", "offline", "host", "backend", "openai_base_url", "server_pinned",
              "temperature", "keep_alive", "bash_timeout", "stream_timeout", "subagent_steps", "timebox", "timebox_grace", "theme", "soul", "system_prompt", "system_prompt_mode", "tricks", "tools_off", "skills_off",
              "verbose", "lang_hint")
 
@@ -299,6 +346,7 @@ def apply_profile(s, data):
     for n in data.get("tricks_on") or []:
         s.set_trick(n, True)
     s.host = normalize_host(s.host)
+    s.openai_base_url = normalize_base_url(s.openai_base_url)
 
 
 def profile_diff(s, data):
