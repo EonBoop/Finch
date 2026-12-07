@@ -2513,3 +2513,19 @@ def test_vision_check_read_file(tmp_path):
     tb.pending_images, tb.vision = [], None
     s.tricks = {}
     assert tb._read_image("a.png", str(tmp_path / "a.png")).startswith("[image attached")
+
+
+def test_finch_argv_source_and_frozen(monkeypatch):
+    monkeypatch.setattr(OS, "FROZEN", False)
+    assert OS.finch_argv() == [_sys.executable, "-I", "-m", "finch"]
+    monkeypatch.setattr(OS, "FROZEN", True)
+    assert OS.finch_argv() == [_sys.executable]     # a PyInstaller build is its own launcher
+    monkeypatch.setattr(OS.shutil, "which", lambda n: None)
+    assert OS.find_python() == OS.PY                # never hand the model finch.exe as "python"
+
+
+def test_scheduler_relaunches_through_osutil():
+    import inspect
+    from finch import scheduler
+    src = inspect.getsource(scheduler)
+    assert '"-m", "finch"' not in src and src.count("osutil.finch_argv()") >= 3

@@ -1172,3 +1172,30 @@ critic step-limit endgame, zero detection, zero send-back on and off, last word.
 - Verified live: llama3.1:8b (no vision) got the warning on `@a.jpg` and the note from `read_file`. It said it
   couldn't see images and made up no number (on the read_file path it then tried to pip install pytesseract, which
   the repeat guard cut off). The control, qwen3.6 on native Ollama, still got the image and answered 7319.
+
+## Follow-up: standalone executables (2026-12-07)
+
+`scripts/build_exe.py` + `packaging/finch.spec` build a one-file PyInstaller binary: `dist/finch` (Linux, 17 MB) and
+`dist\finch.exe` (Windows, 13 MB). There's no cross-compiling, so each binary is built on its own OS (Windows from WSL:
+host Python, venv in `%TEMP%\finch_build`, driven by a `.bat`). `.github/workflows/build.yml` builds both on `v*` tags.
+Entry points: `./build-linux.sh` and `build-windows.bat`. The `.bat` `pushd`es its own dir, so it also runs from
+WSL over `\\wsl.localhost` (cmd prints a harmless "UNC paths are not supported" line first). Its venv sits in
+`%LOCALAPPDATA%\finch-build` so it never meets the Linux `.venv`.
+
+What a frozen build broke, and the fixes:
+
+- **Self-relaunch.** The scheduler ran `sys.executable -I -m finch`. Frozen, `sys.executable` is the binary, which takes no
+  `-I -m`. `osutil.finch_argv()` returns `[exe]` when `sys.frozen`, else the old argv. All three call sites (job, supervisor, daemon) use it.
+- **Python discovery.** `find_python()` fell back to `sys.executable`, which would have handed the model `finch.exe` as
+  its interpreter. When frozen it now falls back to the plain name (`python3`/`python`).
+- **Bootloader environment.** The one-file bootloader prepends its `_MEI` extraction dir to `LD_LIBRARY_PATH` and sets
+  `_PYI_*`. Every `run_bash` child (git, gcc, curl, gdb) would then load the bundled libssl/libz. The daemon, a relaunch
+  that outlives its parent, borrowed the parent's `_MEI` dir: on Windows, "Failed to remove temporary directory". The
+  entry script (`packaging/finch_entry.py`) restores `*_LIBRARY_PATH` from `*_ORIG`, drops `_PYI_*`, and sets
+  `PYINSTALLER_RESET_ENVIRONMENT=1` so relaunches unpack their own copy. Note: `/proc/<pid>/environ` shows only the
+  *initial* env, so checking it on the Python process misleads. Check from a child (`env` through `run_bash`).
+- Data files (`skills/`, `builtin_souls/`, `builtin_profiles/`, and `debug_driver.py`, which is copied out as source for
+  the target's interpreter) are bundled under `finch/`, so the `__file__`-relative lookups work unchanged.
+
+Verified on both OSes with the frozen binary and qwen3.6: a headless task, `schedule run` (supervisor → job child),
+`schedule start/status/stop` (detached daemon), and on Linux the `/settings` UI through `pty_drive.py --exe dist/finch`.

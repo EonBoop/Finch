@@ -727,7 +727,7 @@ def _poll_children():
 
 
 def job_command(job):
-    cmd = [sys.executable, "-I", "-m", "finch", "-p", job["prompt"], "-C", job["workdir"]]
+    cmd = [*osutil.finch_argv(), "-p", job["prompt"], "-C", job["workdir"]]
     if job.get("model"):
         cmd += ["-m", job["model"]]
     if job.get("soul") is not None:
@@ -741,7 +741,7 @@ def job_command(job):
 
 def _launch(job):
     env = osutil.child_env(FINCH_HOME=config.FINCH_HOME)
-    return subprocess.Popen([sys.executable, "-I", "-m", "finch", "schedule", "exec", job["id"]],
+    return subprocess.Popen([*osutil.finch_argv(), "schedule", "exec", job["id"]],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             env=env, cwd=home(), **osutil.detached())
 
@@ -914,7 +914,7 @@ def start_daemon():
     os.makedirs(home(), exist_ok=True)
     env = osutil.child_env(FINCH_HOME=config.FINCH_HOME)
     with open(daemon_log(), "a", encoding="utf-8") as lf:
-        subprocess.Popen([sys.executable, "-I", "-m", "finch", "schedule", "daemon"], stdin=subprocess.DEVNULL,
+        subprocess.Popen([*osutil.finch_argv(), "schedule", "daemon"], stdin=subprocess.DEVNULL,
                          stdout=lf, stderr=subprocess.STDOUT, env=env, cwd=home(), **osutil.detached())
     for _ in range(40):
         time.sleep(0.1)

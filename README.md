@@ -56,6 +56,29 @@ py -m venv .venv; .venv\Scripts\pip install -e .
 .venv\Scripts\finch -m gemma4:12b          # Ollama for Windows listens on 127.0.0.1:11434 by default
 ```
 
+### Standalone executable (no Python needed)
+
+One script per OS bundles Finch, Python and its dependencies into a single file with PyInstaller:
+
+```bash
+./build-linux.sh                # -> dist/finch      (uses .venv, created if missing)
+```
+```bat
+build-windows.bat               :: -> dist\finch.exe  (double-click, or from cmd / PowerShell)
+```
+
+From WSL, the Windows build runs straight from the repo through the host's Python:
+`cmd.exe /c "$(wslpath -w build-windows.bat)"`. Its build venv lives in `%LOCALAPPDATA%\finch-build`, away from the
+Linux `.venv`. Both scripts install the `build` extra (PyInstaller) and then run `scripts/build_exe.py`, which checks
+that the binary starts.
+
+PyInstaller doesn't cross-compile, so build on each OS you want a binary for (the Linux one runs on distros with the
+same or a newer glibc than the build machine). The GitHub workflow `.github/workflows/build.yml` builds both on a
+`v*` tag or by hand from the Actions tab, and uploads them as artifacts. Copy the file anywhere on your `PATH`. It
+behaves like the pip install: same options, same `~/.finch`, and `finch schedule` jobs and the daemon relaunch the
+binary itself. The first start takes a second or two longer while it unpacks. `run_python` and the debugger still need
+a Python on the machine for *your* code; Finch doesn't hand the model its own bundled interpreter.
+
 Finch runs the same on Linux, macOS and Windows; nothing needs configuring. What differs:
 
 - **Shell.** `run_bash` (and `!cmd` in the REPL) uses bash on Linux/macOS. On Windows it uses **Git Bash** if

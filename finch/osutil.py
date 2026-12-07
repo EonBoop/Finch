@@ -113,7 +113,20 @@ def find_python():
         p = shutil.which(n)
         if p and "\\windowsapps\\" not in p.lower():
             return p
+    if FROZEN:      # sys.executable is finch itself, not an interpreter
+        return PY
     return sys.executable or PY
+
+
+FROZEN = bool(getattr(sys, "frozen", False))    # running from a PyInstaller build
+
+
+def finch_argv():
+    """argv that starts Finch again (scheduler supervisor, jobs, daemon). A frozen build is its
+    own executable; from source use -I so the cwd isn't put on sys.path."""
+    if FROZEN:
+        return [sys.executable]
+    return [sys.executable, "-I", "-m", "finch"]
 
 
 # ---------------- processes ----------------

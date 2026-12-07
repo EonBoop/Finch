@@ -31,10 +31,11 @@ ap.add_argument("--cwd", default=os.getcwd(), help="working directory for finch 
 ap.add_argument("-m", "--model", default="qwen3.6:35b-a3b-q4_K_M")
 ap.add_argument("--size", default="110x45", help="COLSxROWS")
 ap.add_argument("--prompt", default="❯", help="prompt glyph WAIT looks for (theme-dependent)")
+ap.add_argument("--exe", help="finch executable to drive (default: the venv's; e.g. dist/finch)")
 ap.add_argument("steps", nargs="*")
 args = ap.parse_args()
 cols, rows = (int(x) for x in args.size.split("x"))
-finch = os.path.join(os.path.dirname(sys.executable), "finch")
+finch = args.exe or os.path.join(os.path.dirname(sys.executable), "finch")
 finch = finch if os.path.exists(finch) else shutil.which("finch")
 
 child = None
