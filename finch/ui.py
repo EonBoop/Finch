@@ -29,6 +29,7 @@ TOOL_LABEL = {
     "todo": "Update Todos", "finish": "Finish", "skills": "Skill", "enable_tools": "EnableTools",
     "memory_store": "Remember", "memory_recall": "Recall", "batch_tools": "Batch", "mcp_call": "MCP",
     "delete_file": "Delete", "spawn_agent": "Agent", "debug": "Debug", "critic": "Critic",
+    "screenshot": "Screenshot",
 }
 SPIN_WORDS = ("Thinking", "Pondering", "Working", "Reasoning", "Composing", "Considering", "Brewing",
               "Mulling", "Crafting", "Noodling")
@@ -65,6 +66,8 @@ def tool_arg_summary(name, a):
         return short("; ".join(map(str, a.get("queries") or [])), 80)
     if name == "web_fetch":
         return short(a.get("url", ""), 80)
+    if name == "screenshot":
+        return short(a.get("target", ""), 80)
     if name == "skills":
         return f"{a.get('action', 'list')} {a.get('name', '')}".strip()
     if name == "enable_tools":
@@ -283,6 +286,9 @@ class TerminalUI:
             if not res.startswith("[edited"):
                 return Text(short(res, 300), style="err")
             return self._diff(str(args.get("old", "")), str(args.get("new", "")), res)
+        if name == "screenshot":
+            saved = next((ln for ln in lines if ln.startswith("[screenshot saved")), lines[0] if lines else res)
+            return Text(short(saved, 200), style="err" if error or not res.startswith("[image attached") else "dim")
         if name == "read_file":
             if res.startswith("[image"):
                 return Text(short(res, 200), style="dim")

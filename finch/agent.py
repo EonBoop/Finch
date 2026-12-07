@@ -82,7 +82,7 @@ ENDGAME_NOTE = ("⏳ [harness] {n} steps left before the step limit. Finish now 
                 "with a summary that says what works and what is not done. Do not start anything new.")
 FINISH_ONLY = ("⏳ [harness] Last step: only finish is available. Call finish now with a summary of what works "
                "and what is not done.")
-CHECK_TOOLS = ("run_bash", "run_python", "debug")
+CHECK_TOOLS = ("run_bash", "run_python", "debug", "screenshot")
 SUB_MAX_PER_TURN = 6        # spawn_agent calls per top-level turn
 SUB_RESULT_CAP = 3000       # chars of a subagent's summary handed back to the parent
 WRITE_TOOLS = ("create_file", "edit_file", "append_file")
@@ -102,6 +102,8 @@ OVERFLOW_MARKS = ("prompt is too long", "too long", "exceeds context", "context 
 
 def is_tool_error(res, name=""):
     r = str(res)[:300].lower()
+    if name == "screenshot":    # the program's own output may hold "traceback"; the picture is the result
+        return r.startswith(("[screenshot failed", "[screenshot refused", "[tool error", "[safety"))
     if name == "debug":     # a crash or traceback in the transcript is the finding, not a tool failure
         return r.startswith(("[debug error", "[tool error", "[safety"))
     if name in ("run_bash", "run_python") and r.startswith("[exit 0]"):
@@ -305,6 +307,8 @@ class Agent:
             names.discard("skills")
         if offline:
             names -= T.ONLINE_TOOLS
+        if "screenshot" in names and not self.tb.tool_usable("screenshot"):
+            names.discard("screenshot")     # no vision: a picture it can't see is wasted context
         if "mcp_call" in names and not (self.mcp and self.mcp.config()):
             names.discard("mcp_call")
         order = [t["function"]["name"] for t in T.CORE_TOOLS + T.ADVANCED_TOOLS]

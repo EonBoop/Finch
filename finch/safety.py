@@ -250,8 +250,8 @@ class Gate:
     def check(self, name, args, workdir):
         """Returns a refusal message, or None to allow."""
         try:
-            if name in ("run_bash", "run_python", "debug"):
-                cmd = str(args.get("command") or args.get("code") or "")
+            if name in ("run_bash", "run_python", "debug", "screenshot"):
+                cmd = str(args.get("command") or args.get("code") or args.get("target") or "")
                 if name == "debug":     # runs the program and the commands (gdb `shell`, pdb `!`)
                     vals = [args.get(k) or "" for k in ("target", "args", "commands", "breakpoints")]
                     cmd = " ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v) for v in vals)
@@ -263,7 +263,7 @@ class Gate:
                     r = self.risk_classify(cmd, workdir)
                     if r:
                         return r
-                if name == "run_bash" and name not in self.allow_all and self.s.on("boundary_confirm"):
+                if name in ("run_bash", "screenshot") and name not in self.allow_all and self.s.on("boundary_confirm"):
                     folded = " ".join(fold_inside_paths(cmd, workdir, self.allow_dirs).lower().split())
                     for pat in BASH_ESCAPE:
                         if re.search(pat, folded):

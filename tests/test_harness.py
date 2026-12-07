@@ -2515,6 +2515,139 @@ def test_vision_check_read_file(tmp_path):
     assert tb._read_image("a.png", str(tmp_path / "a.png")).startswith("[image attached")
 
 
+# ---- screenshot tool, MCP image passthrough, visual_check skill ----
+PNG_1PX = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                        "1f15c4890000000d49444154789c6360f8cf000000040001f61738550000000049454e44ae426082")
+
+
+def test_mcp_image_content_reaches_the_model(tmp_path):
+    from types import SimpleNamespace
+    from finch import mcp as M
+    import base64
+    srv = M.StdioServer("pw", {"command": "x"})
+    srv.start = lambda: None
+    b64 = base64.b64encode(PNG_1PX).decode()
+    srv._rpc = lambda *a, **k: {"content": [
+        {"type": "text", "text": "took it"},
+        {"type": "image", "data": b64, "mimeType": "image/png"},
+        {"type": "resource", "resource": {"uri": "x://a", "mimeType": "image/png", "blob": b64}},
+        {"type": "audio", "data": "zz"}]}
+    # without a sink (old callers): still a placeholder, nothing breaks
+    assert "[image content]" in srv.call("shot", {})
+    tb = box(tmp_path)
+    tb.vision = True
+    mgr = M.MCPManager.__new__(M.MCPManager)
+    mgr.server = lambda name: srv
+    mgr.config = lambda: {"pw": {}}
+    tb.mcp = mgr
+    out = tb.run("mcp_call", {"server": "pw", "tool": "shot"})
+    assert "took it" in out and out.count("[image attached: image from pw.shot (image/png)") == 2
+    assert "[audio content]" in out and tb.pending_images == [b64, b64]
+    # no vision: images are not queued, the model is told why
+    tb.pending_images, tb.vision = [], False
+    assert "[image not attached" in tb.run("mcp_call", {"server": "pw", "tool": "shot"}) and not tb.pending_images
+
+
+def test_screenshot_targets_are_classified(tmp_path):
+    (tmp_path / "a.png").write_bytes(PNG_1PX)
+    (tmp_path / "index.html").write_text("<p>hi</p>")
+    (tmp_path / "game.py").write_text("print(1)")
+    run = tmp_path / "app"
+    run.write_text("#!/bin/sh\n")
+    run.chmod(0o755)
+    c = lambda t: T.classify_shot_target(t, str(tmp_path))
+    assert c("https://example.com") == ("url", "https://example.com")
+    assert c("localhost:8000/x") == ("url", "http://localhost:8000/x")
+    assert c("index.html") == ("url", "file://" + str(tmp_path / "index.html"))
+    assert c("a.png") == ("image", str(tmp_path / "a.png"))
+    assert c("game.py") == ("command", "python3 game.py")
+    assert c("app") == ("command", "./app")
+    assert c("python3 game.py --level 2") == ("command", "python3 game.py --level 2")
+
+
+def test_screenshot_of_an_image_attaches_it_and_needs_vision(tmp_path):
+    (tmp_path / "a.png").write_bytes(PNG_1PX)
+    tb = box(tmp_path)
+    tb.vision = True
+    assert tb.run("take_screenshot", {"url": "a.png"}).startswith("[image attached: a.png")    # aliases
+    assert len(tb.pending_images) == 1
+    tb.vision = False
+    assert tb.run("screenshot", {"target": "a.png"}).startswith("[screenshot not taken]")
+    assert not tb.tool_usable("screenshot")
+    tb.s.tricks = {"vision_check": False}
+    assert tb.tool_usable("screenshot")
+
+
+@pytest.mark.skipif(OS.IS_WIN, reason="window capture is X11-only")
+def test_screenshot_reports_a_program_that_exits_early(tmp_path, monkeypatch):
+    (tmp_path / "crash.py").write_text("raise SystemExit('boom: no window')")
+    monkeypatch.setattr(T.shutil, "which", lambda n, _w=T.shutil.which: "/usr/bin/import" if n == "import" else
+                        (None if n == "Xvfb" else _w(n)))
+    monkeypatch.setenv("DISPLAY", ":0")
+    tb = box(tmp_path)
+    tb.vision = True
+    out = tb.run("screenshot", {"target": "crash.py"})
+    assert out.startswith("[screenshot failed: the program exited (code 1)") and "boom: no window" in out
+    from finch.agent import is_tool_error
+    assert is_tool_error(out, "screenshot")
+    assert not is_tool_error("[image attached: x]\n[program output]\nTraceback (most recent call last)", "screenshot")
+
+
+def test_screenshot_command_goes_through_the_safety_gate(tmp_path):
+    s = settings()
+    g = Gate(s)
+    assert g.check("screenshot", {"target": "sudo rm x"}, str(tmp_path)).startswith("[safety gate")
+    assert g.check("screenshot", {"target": "python3 game.py"}, str(tmp_path)) is None
+
+
+def test_visual_tasks_route_to_screenshot_and_preload_the_skill(tmp_path):
+    cats = H.route_categories("build a pygame game with a bouncing ball")
+    assert "visual" in cats and "screenshot" in H.CATEGORY_TOOLS["visual"]
+    tb = box(tmp_path)
+    tb.vision = True
+    pre = tb.preloaded_skills(cats)
+    assert any(p.startswith("### SKILL: visual_check") for p in pre)
+    tb.vision = False           # requires: screenshot -> hidden for a model that can't see
+    assert "visual_check" in tb.hidden_skills()
+
+
+@pytest.mark.skipif(not T.find_browser(), reason="no headless browser")
+def test_screenshot_of_an_html_page_live(tmp_path):
+    (tmp_path / "page.html").write_text("<body style='margin:0;background:#f00'></body>")
+    tb = box(tmp_path)
+    tb.vision = True
+    out = tb.run("screenshot", {"target": "page.html", "size": "320x200", "wait": 0.5})
+    assert out.startswith("[image attached: .finch/screenshots/shot_"), out
+    shots = list((tmp_path / ".finch" / "screenshots").glob("*.png"))
+    assert len(shots) == 1 and shots[0].read_bytes()[:8] == PNG_1PX[:8] and len(tb.pending_images) == 1
+
+
+@pytest.mark.skipif(not OS.imagemagick()[0], reason="no ImageMagick")
+def test_big_screenshots_are_downscaled_for_the_model(tmp_path, monkeypatch):
+    import builtins, subprocess as sp
+    conv, ident = OS.imagemagick()
+    real_import = builtins.__import__
+    monkeypatch.setattr(builtins, "__import__",       # exercise the ImageMagick path even where PIL exists
+                        lambda n, *a, **k: (_ for _ in ()).throw(ImportError()) if n == "PIL" else real_import(n, *a, **k))
+    big, small = tmp_path / "big.png", tmp_path / "small.png"
+    sp.run(conv + ["-size", "2048x1280", "xc:red", str(big)], check=True)
+    sp.run(conv + ["-size", "800x500", "xc:red", str(small)], check=True)
+    out = T.shrink_for_model(str(big))
+    assert out.endswith("big_model.png") and big.exists()
+    assert sp.run(ident + ["-format", "%wx%h", out], capture_output=True, text=True).stdout == "1024x640"
+    assert T.shrink_for_model(str(small)) == str(small)
+
+
+def test_finish_may_cite_a_screenshot_the_tool_saved(tmp_path):
+    d = tmp_path / ".finch" / "screenshots"
+    d.mkdir(parents=True)
+    (d / "shot_1.png").write_bytes(PNG_1PX)
+    wd = str(tmp_path)
+    assert T.missing_files_in_text("Verified, see .finch/screenshots/shot_1.png", wd) == []
+    assert T.missing_files_in_text("Verified, see shot_1.png", wd) == []
+    assert T.missing_files_in_text("Wrote app.py and shot_2.png", wd) == ["app.py", "shot_2.png"]
+
+
 def test_finch_argv_source_and_frozen(monkeypatch):
     monkeypatch.setattr(OS, "FROZEN", False)
     assert OS.finch_argv() == [_sys.executable, "-I", "-m", "finch"]
@@ -2529,3 +2662,19 @@ def test_scheduler_relaunches_through_osutil():
     from finch import scheduler
     src = inspect.getsource(scheduler)
     assert '"-m", "finch"' not in src and src.count("osutil.finch_argv()") >= 3
+
+
+def test_imagemagick_never_picks_windows_disk_convert(monkeypatch):
+    found = {"convert": r"C:\Windows\System32\convert.exe", "identify": None, "magick": None}
+    monkeypatch.setattr(OS.shutil, "which", lambda n: found.get(n))
+    monkeypatch.setattr(OS, "IS_WIN", True)
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    monkeypatch.setattr(OS.os.path, "normcase", lambda p: p.replace("/", "\\").lower())
+    monkeypatch.setattr(OS.os.path, "abspath", lambda p: p)
+    assert OS.imagemagick() == (None, None)                     # no identify, and convert is the disk tool
+    found["identify"] = r"C:\Windows\System32\identify.exe"
+    assert OS.imagemagick() == (None, None)                     # still the disk tool
+    found["convert"] = r"C:\Program Files\ImageMagick-6\convert.exe"
+    assert OS.imagemagick()[0] == [found["convert"]]
+    found["magick"] = r"C:\Program Files\ImageMagick-7\magick.exe"
+    assert OS.imagemagick() == ([found["magick"]], [found["magick"], "identify"])

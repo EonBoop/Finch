@@ -88,15 +88,23 @@ class StdioServer:
         self.start()
         return self._rpc("tools/list", {}).get("tools", [])
 
-    def call(self, tool, args):
+    def call(self, tool, args, on_image=None):
+        """on_image(base64, mime, label) -> note: image content is handed to it (the agent attaches it to the
+        next request) instead of being dropped."""
         self.start()
         res = self._rpc("tools/call", {"name": tool, "arguments": args}, timeout=120)
         parts = []
         for c in res.get("content", []):
-            if c.get("type") == "text":
+            kind = c.get("type")
+            img = _image_of(c)
+            if kind == "text":
                 parts.append(c.get("text", ""))
+            elif img and on_image:
+                parts.append(on_image(img[0], img[1], f"{self.name}.{tool}"))
+            elif kind == "resource" and (c.get("resource") or {}).get("text"):
+                parts.append(c["resource"]["text"])
             else:
-                parts.append(f"[{c.get('type')} content]")
+                parts.append(f"[{kind} content]")
         out = "\n".join(parts) or json.dumps(res)[:2000]
         return ("[MCP tool error] " if res.get("isError") else "") + out[:8000]
 
@@ -107,6 +115,16 @@ class StdioServer:
             except Exception:
                 pass
             self.proc = None
+
+
+def _image_of(c):
+    """(base64, mime) for an MCP image block, or an embedded resource that is an image blob; else None."""
+    if c.get("type") == "image" and c.get("data"):
+        return c["data"], c.get("mimeType", "")
+    r = c.get("resource") if c.get("type") == "resource" else None
+    if r and r.get("blob") and str(r.get("mimeType", "")).startswith("image/"):
+        return r["blob"], r["mimeType"]
+    return None
 
 
 def _compact_schema(js):
@@ -213,12 +231,12 @@ class MCPManager:
                 out[k] = v
         return out
 
-    def call(self, server, tool, args, workdir):
+    def call(self, server, tool, args, workdir, on_image=None):
         srv = self.server(server)
         if not srv:
             return f"[MCP server '{server}' not configured. Configured: {', '.join(self.config()) or 'none'}]"
         try:
-            res = srv.call(tool, self._resolve_paths(args, workdir))
+            res = srv.call(tool, self._resolve_paths(args, workdir), on_image=on_image)
         except Exception as e:
             return f"[mcp_call error: {e}]"
         if any(k in res.lower() for k in ("access denied", "outside allowed", "not in allowed", "permission denied")):
@@ -226,9 +244,9 @@ class MCPManager:
                     "workdir use the built-in create_file/read_file/edit_file/list_dir.]")
         return res
 
-    def call_flat(self, flat, args, workdir):
+    def call_flat(self, flat, args, workdir, on_image=None):
         server, _, tool = flat.partition(".")
-        return self.call(server, tool, args, workdir)
+        return self.call(server, tool, args, workdir, on_image=on_image)
 
     def close(self):
         for s in self.servers.values():

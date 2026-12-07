@@ -129,6 +129,21 @@ def finch_argv():
     return [sys.executable, "-I", "-m", "finch"]
 
 
+def imagemagick():
+    """(convert_argv, identify_argv) for ImageMagick, or (None, None). Prefers v7's `magick`. On
+    Windows a bare `convert` is usually System32\\convert.exe, the FAT->NTFS disk converter: never use it."""
+    m = shutil.which("magick")
+    if m:
+        return [m], [m, "identify"]
+    conv, ident = shutil.which("convert"), shutil.which("identify")
+    if not (conv and ident):
+        return None, None
+    if IS_WIN:
+        sysroot = os.path.normcase(os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows")
+        if os.path.normcase(os.path.abspath(conv)).startswith(sysroot.rstrip("\\") + "\\"):
+            return None, None
+    return [conv], [ident]
+
 # ---------------- processes ----------------
 def new_group():
     """Popen kwargs: the child leads its own process group, so the whole tree can be killed

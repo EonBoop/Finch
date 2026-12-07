@@ -1173,6 +1173,58 @@ critic step-limit endgame, zero detection, zero send-back on and off, last word.
   couldn't see images and made up no number (on the read_file path it then tried to pip install pytesseract, which
   the repeat guard cut off). The control, qwen3.6 on native Ollama, still got the image and answered 7319.
 
+## Screenshot tool, MCP image passthrough, visual_check skill (2026-12-03)
+
+- Why: vision models could already look at image *files* (`read_file`, `@img`), but they couldn't see what a GUI,
+  game or page they built actually shows, and MCP image results were replaced by `[image content]`.
+- `screenshot(target, wait, size)` (advanced tool, category `visual`, aliases `take_screenshot`, `capture_screen`…):
+  - URL / `localhost:PORT` / .html .htm .svg → headless Chromium (`--screenshot --virtual-time-budget`). It tries
+    without `--no-sandbox` first and falls back to it. `find_browser`: `FINCH_BROWSER`, PATH names, then
+    `~/.cache/ms-playwright` (headless shell first).
+  - image file → same as `read_file`.
+  - command / .py / executable → `shoot_command`: private `Xvfb :99+` if installed (set
+    `FINCH_SCREENSHOT_DISPLAY=host` to skip it), else `$DISPLAY`. It forces X11 (`WAYLAND_DISPLAY` unset,
+    `SDL_VIDEODRIVER=x11`, `QT_QPA_PLATFORM=xcb`, `GDK_BACKEND=x11`), compares the windows before and after with
+    `xwininfo -root -tree`, picks the largest new window ≥40×40, waits `wait` s after it appears, then runs
+    `import -window <id>`. Process group SIGTERM→SIGKILL. A program that exits before it's captured returns
+    `[screenshot failed: …]` with its output.
+  - WSLg note: `import -window root` fails on rootless XWayland ("Resource temporarily unavailable"), but capturing
+    one window works. Xvfb isn't installed here (needs sudo), so captures run on the host display and the window
+    flashes up briefly.
+  - Safety: `Gate.check` treats `screenshot` like `run_bash` (target = command), including boundary_confirm.
+    Offline mode allows only localhost/file URLs.
+  - Hidden from the tool surface (and `visual_check` hidden via `requires`) when `tb.vision is False` and
+    `vision_check` is on. It counts as a check tool (`CHECK_TOOLS`); `is_tool_error` ignores a traceback in the
+    program output once a picture was taken.
+- `ToolBox.attach_image(bytes|b64, label)` is now the single place that queues images (vision check, 20 MB cap,
+  4 per turn). `_read_image`, `screenshot` and MCP all use it.
+- MCP: `StdioServer.call(..., on_image=)`. `_image_of` accepts `{"type":"image","data","mimeType"}` and
+  `{"type":"resource","resource":{"blob","mimeType":"image/*"}}`. Text resources are now inlined too. Without a
+  sink the old placeholder is kept.
+- `SKILL_INDEX_MAX` 16 → 18: 16 built-ins now, keeping 2 slots for the user's own skills inline.
+- Tests: 7 new (MCP image passthrough + no-vision, target classification, image target + aliases + vision gating,
+  early-exit error, safety gate, routing/preload, a live HTML capture skipped if there's no browser). 280 pass.
+  Run with `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` on this machine, because ROS's launch_testing plugin breaks collection.
+- Live end-to-end (headless `-y`, two tasks: "what does page.html show" where the words are drawn on a `<canvas>`
+  from char codes, so they're not in the source, plus "write a tkinter app and check it with a screenshot"):
+  - Run 1, qwen3.6:35b-a3b at 1280x800: Ollama's Vulkan backend hit `ggml_vulkan: device lost` while encoding the
+    image (`encode_mtmd_`), which wedged the runner. Both runs timed out. Fixed by unloading with `keep_alive: 0`.
+  - Direct API tests: qwen3.6 misread 1280-wide text every time ("SWEETMELON", "The Magic Eye") but read 640-1024
+    correctly. Hence `SHOT_SIZE` 1024x640 and `SHOT_MAX_SIDE` 1024. Even at 1024 qwen is fragile on this machine:
+    the same picture at 1024x640 → "THE GREEN HOUSE", at 1023x639 → right. With tools in the request it often
+    answered empty or made up text. Images *were* delivered on user and tool roles (≈700 prompt tokens).
+  - Run 2, qwen3.6: the pipeline worked (skill preloaded, screenshot attached, done in 108 s / 248 s), but the
+    answers were wrong: "WELCOME TO THE FINCH", and "every element renders correctly" when the Fire button was
+    clipped at the bottom. Asked directly about that screenshot, qwen did spot the clipping.
+  - gemma4:12b: read the canvas text right at 4/4 sizes. Finch t1 was correct ("ORANGE PELICAN 73", green) in
+    67 s. t2 passed in 703 s but missed the clipped button. Recommend gemma4 for screenshot work here.
+  - Bugs found and fixed from these runs: (1) `missing_files_in_text` did `strip("./")`, turning
+    `.finch/screenshots/x.png` into `finch/…`, so a summary that cited the screenshot was rejected (qwen then
+    copied the PNG into the project). It now checks the raw token and the screenshots dir. (2) The skill told the
+    model to check the program starts with run_bash, so both models ran `app.py &` / `http.server &`, which block
+    run_bash for the full 120 s. Step 1 now says don't.
+  - Still open: run_bash blocks on `cmd &` because the background job keeps the pipes open (pre-existing).
+
 ## Follow-up: standalone executables (2026-12-07)
 
 `scripts/build_exe.py` + `packaging/finch.spec` build a one-file PyInstaller binary: `dist/finch` (Linux, 17 MB) and
@@ -1199,3 +1251,13 @@ What a frozen build broke, and the fixes:
 
 Verified on both OSes with the frozen binary and qwen3.6: a headless task, `schedule run` (supervisor → job child),
 `schedule start/status/stop` (detached daemon), and on Linux the `/settings` UI through `pty_drive.py --exe dist/finch`.
+
+## Follow-up: screenshot downscale never runs Windows' convert.exe (2026-12-07)
+
+`shrink_for_model` looked up `which("convert") or which("magick")`. On Windows the first hit is
+`C:\Windows\System32\convert.exe`, the FAT→NTFS volume converter, and Finch ran it on every big screenshot when PIL was
+missing. It only answered "Invalid Parameter" because the arguments weren't a drive. The lookup is now
+`osutil.imagemagick()`: v7 `magick` first (`magick identify` for dimensions), then v6 `convert`+`identify`, and on
+Windows any `convert` under `%SystemRoot%` is rejected. `shoot_command` uses `osutil.IS_WIN` in place of `os.name`. The
+downscale test builds its images through the helper. The X11 window-capture test skips on Windows, where the tool
+correctly reports that capture needs X11. Windows suite: 280 passed, 5 skipped (it had 2 failures).

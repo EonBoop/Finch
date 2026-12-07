@@ -32,7 +32,7 @@ ARR = {"type": "array", "items": {"type": "string"}}
 
 ENABLE_TOOLS_DESC = "Enable advanced tools on demand: "
 ENABLE_LISTED = ("run_python", "debug", "append_file", "delete_file", "search_files", "web_search", "web_fetch",
-                 "memory_store", "memory_recall", "mcp_call", "spawn_agent")
+                 "memory_store", "memory_recall", "mcp_call", "spawn_agent", "screenshot")
 
 CORE_TOOLS = [
     _f("create_file", "Create or overwrite a file. Overwriting an existing larger file requires replace=true",
@@ -73,6 +73,10 @@ ADVANCED_TOOLS = [
     _f("spawn_agent", "Hand one self-contained subtask to a subagent with a fresh context; it works with tools and "
        "returns only its summary. It can't see this conversation: put every detail it needs in task",
        {"task": S}),
+    _f("screenshot", "See what a project looks like (vision models): target is a URL, an .html/.svg file, an image "
+       "file, or a shell command that opens a window (e.g. 'python game.py'). It is started, captured after wait "
+       "seconds, stopped, and the PNG is attached for you to look at",
+       {"target": S, "wait": N, "size": S}, ["target"]),
 ]
 ALL_BUILTIN = {t["function"]["name"]: t for t in CORE_TOOLS + ADVANCED_TOOLS}
 READ_FILE_OFFICE = copy.deepcopy(ALL_BUILTIN["read_file"])     # advertised only while office_extract is on
@@ -87,7 +91,8 @@ REQ_ARGS = {"create_file": ["path", "content"], "read_file": ["path"], "edit_fil
             "list_dir": ["path"], "run_bash": ["command"], "run_python": ["code"],
             "append_file": ["path", "content"], "delete_file": ["path"], "todo": ["action"],
             "skills": ["action"], "finish": ["summary"], "search_files": ["path", "pattern"],
-            "web_search": ["query"], "web_fetch": ["url"], "spawn_agent": ["task"], "debug": ["target"]}
+            "web_search": ["query"], "web_fetch": ["url"], "spawn_agent": ["task"], "debug": ["target"],
+            "screenshot": ["target"]}
 
 
 
@@ -122,6 +127,8 @@ ALIASES = {
     "subagent": "spawn_agent", "spawn_subagent": "spawn_agent", "delegate": "spawn_agent",
     "delegate_task": "spawn_agent", "run_agent": "spawn_agent",
     "debugger": "debug", "gdb": "debug", "lldb": "debug", "pdb": "debug", "run_debugger": "debug",
+    "take_screenshot": "screenshot", "capture_screen": "screenshot", "screen_capture": "screenshot",
+    "capture_screenshot": "screenshot", "view_image": "read_file",
 }
 ARG_ALIASES = {
     "path": ("file_path", "filepath", "filename", "file", "dir", "directory", "target_file"),
@@ -132,7 +139,7 @@ ARG_ALIASES = {
     "code": ("script", "source", "python"),
     "summary": ("result", "message", "answer", "text"),
     "task": ("prompt", "description", "instructions", "goal", "subtask"),
-    "target": ("program", "binary", "executable", "file", "path", "script"),
+    "target": ("program", "binary", "executable", "file", "path", "script", "url", "command", "cmd", "app"),
     "breakpoints": ("breakpoint", "breaks", "bp"),
     "commands": ("cmds", "command"),
 }
@@ -516,7 +523,7 @@ def list_skills(workdir, off=()):
     return "\n".join(lines) or "(none)"
 
 
-SKILL_INDEX_MAX = 16
+SKILL_INDEX_MAX = 18
 
 
 def skills_def(workdir, off=()):
@@ -711,7 +718,224 @@ def web_fetch(url, workdir):
         return f"[web_fetch error: {e}]"
 
 
-OPT_ARGS = {"debug": ["breakpoints", "commands"]}     # optional args that still get alias mapping
+# ---- screenshot ----
+SHOT_WAIT, SHOT_WAIT_MAX, SHOT_SIZE = 2.0, 30.0, (1024, 640)
+SHOT_MAX_SIDE = 1024    # attached copy: qwen3.6 misread 1280x800 text that it read right at 640-1024 wide
+SHOT_WINDOW_TIMEOUT = 20.0      # seconds to wait for the program's first window
+PAGE_EXTS = (".html", ".htm", ".xhtml", ".svg")
+_XWIN_RE = re.compile(r'^\s*(0x[0-9a-f]+) "(.*?)": .*?(\d+)x(\d+)\+-?\d+\+-?\d+\s+\+(-?\d+)\+(-?\d+)', re.M)
+
+
+def find_browser():
+    """A Chromium-family browser that can take a headless screenshot, or None."""
+    env = os.environ.get("FINCH_BROWSER")
+    if env and (shutil.which(env) or os.path.exists(env)):
+        return shutil.which(env) or env
+    for n in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome",
+              "microsoft-edge", "msedge"):
+        if shutil.which(n):
+            return shutil.which(n)
+    pw = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or os.path.expanduser("~/.cache/ms-playwright")
+    for pat in ("chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell",
+                "chromium-*/chrome-linux*/chrome"):
+        hits = sorted(glob.glob(os.path.join(pw, pat)))
+        if hits:
+            return hits[-1]
+    mac = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    return mac if os.path.exists(mac) else None
+
+
+def classify_shot_target(target, workdir):
+    """-> ("url", url) | ("image", real path) | ("command", shell command)."""
+    t = target.strip()
+    if re.match(r"(?i)(https?|file)://", t):
+        return "url", t
+    if re.fullmatch(r"(localhost|127\.0\.0\.1|\[::1\]):\d+(/\S*)?", t):
+        return "url", "http://" + t
+    real = os.path.realpath(os.path.join(workdir, os.path.expanduser(t)))
+    if os.path.isfile(real):
+        low = real.lower()
+        if low.endswith(IMG_EXTS):
+            return "image", real
+        if low.endswith(PAGE_EXTS):
+            return "url", "file://" + real
+        if low.endswith(".py"):
+            return "command", "python3 " + _shq(t)
+        if os.access(real, os.X_OK):
+            return "command", (t if os.path.isabs(t) or t.startswith(".") else "./" + t)
+    return "command", t
+
+
+def _shq(s):
+    import shlex
+    return shlex.quote(s)
+
+
+def shoot_url(url, out, w, h, wait):
+    """Headless-browser screenshot of a page. -> (note, log)."""
+    br = find_browser()
+    if not br:
+        return ("no Chromium-family browser found (install chromium, or `npx playwright install chromium`, "
+                "or set FINCH_BROWSER)"), ""
+    prof = tempfile.mkdtemp(prefix="finch_shot_")
+    argv = [br, "--headless", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--mute-audio",
+            "--disable-dev-shm-usage", f"--user-data-dir={prof}", f"--window-size={w},{h}",
+            f"--virtual-time-budget={int(wait * 1000)}", f"--screenshot={out}", url]
+    try:
+        for extra in ([], ["--no-sandbox"]):    # the sandbox can't start in some containers/WSL setups
+            try:
+                p = subprocess.run(argv[:1] + extra + argv[1:], capture_output=True, text=True,
+                                   timeout=wait + 60)
+            except subprocess.TimeoutExpired:
+                return "browser timed out", ""
+            if os.path.exists(out) and os.path.getsize(out):
+                return f"page {url} at {w}x{h} after {wait:g}s", ""
+        log = "\n".join(ln for ln in (p.stderr or "").splitlines() if "ERROR" in ln or "rror" in ln)
+        return f"browser exited {p.returncode} without a screenshot", log
+    finally:
+        shutil.rmtree(prof, ignore_errors=True)
+
+
+def shrink_for_model(path, max_side=SHOT_MAX_SIDE):
+    """Path of a copy no larger than max_side (the original stays full size), or path if small/no tool."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            if max(im.size) <= max_side:
+                return path
+            im.thumbnail((max_side, max_side))
+            small = path[:-4] + "_model.png"
+            im.save(small)
+            return small
+    except ImportError:
+        pass
+    except Exception:
+        return path
+    conv, ident = osutil.imagemagick()
+    if not conv:
+        return path
+    small = path[:-4] + "_model.png"
+    try:
+        dims = subprocess.run(ident + ["-format", "%w %h", path], capture_output=True, text=True, timeout=15).stdout
+        if max(int(x) for x in dims.split()[:2]) <= max_side:
+            return path
+        r = subprocess.run(conv + [path, "-resize", f"{max_side}x{max_side}>", small], capture_output=True, timeout=30)
+        return small if r.returncode == 0 and os.path.exists(small) else path
+    except Exception:
+        return path
+
+
+def _x_windows(display):
+    """{id: (name, w, h)} of the named windows on an X display ({} if xwininfo is missing)."""
+    if not shutil.which("xwininfo"):
+        return {}
+    try:
+        r = subprocess.run(["xwininfo", "-root", "-tree", "-display", display], capture_output=True,
+                           text=True, timeout=5)
+    except Exception:
+        return {}
+    return {m.group(1): (m.group(2), int(m.group(3)), int(m.group(4))) for m in _XWIN_RE.finditer(r.stdout)}
+
+
+def _pick_window(before, now):
+    """Largest new named window that is big enough to be the app's main window."""
+    new = [(w * h, wid) for wid, (name, w, h) in now.items() if wid not in before and w >= 40 and h >= 40]
+    return max(new)[1] if new else None
+
+
+def _start_xvfb(w, h):
+    """A private virtual display. -> (proc, ':N') or (None, None)."""
+    if not shutil.which("Xvfb") or os.environ.get("FINCH_SCREENSHOT_DISPLAY") == "host":
+        return None, None
+    for n in range(99, 140):
+        if os.path.exists(f"/tmp/.X11-unix/X{n}") or os.path.exists(f"/tmp/.X{n}-lock"):
+            continue
+        proc = subprocess.Popen(["Xvfb", f":{n}", "-screen", "0", f"{w}x{h}x24", "-nolisten", "tcp"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(40):
+            if os.path.exists(f"/tmp/.X11-unix/X{n}"):
+                return proc, f":{n}"
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        _kill_tree(proc)
+    return None, None
+
+
+def _kill_tree(proc):
+    import signal
+    if proc is None or proc.poll() is not None:
+        return
+    for sig, t in ((signal.SIGTERM, 2), (signal.SIGKILL, 2)):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.send_signal(sig)
+            except Exception:
+                pass
+        try:
+            proc.wait(t)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def shoot_command(cmd, workdir, out, w, h, wait, timeout):
+    """Start a GUI program, capture its window after it has been up `wait` seconds, stop it. -> (note, log)."""
+    if osutil.IS_WIN or not shutil.which("import"):
+        return "capturing a program's window needs ImageMagick's `import` on an X11/WSLg system", ""
+    xvfb, disp = _start_xvfb(w, h)
+    disp = disp or os.environ.get("DISPLAY")
+    if not disp:
+        return "no display: install Xvfb (apt install xvfb) or run Finch where DISPLAY is set", ""
+    env = dict(os.environ, DISPLAY=disp, SDL_VIDEODRIVER="x11", QT_QPA_PLATFORM="xcb", GDK_BACKEND="x11",
+               MPLBACKEND=os.environ.get("MPLBACKEND", "TkAgg"), PYTHONUNBUFFERED="1")
+    env.pop("WAYLAND_DISPLAY", None)        # force X11 so the window can be captured
+    logf = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
+    before = _x_windows(disp)
+    proc = None
+    try:
+        proc = subprocess.Popen(cmd, shell=True, cwd=workdir, env=env, stdout=logf, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        t0, wid, seen_at = time.time(), None, None
+        limit = min(SHOT_WINDOW_TIMEOUT, max(timeout, 5))
+        while time.time() - t0 < limit + wait:
+            if proc.poll() is not None:
+                break
+            if seen_at is None:
+                wid = _pick_window(before, _x_windows(disp))
+                if wid:
+                    seen_at = time.time()
+                elif time.time() - t0 > limit:
+                    break
+            elif time.time() - seen_at >= wait:
+                break
+            time.sleep(0.2)
+        if proc.poll() is not None:
+            logf.seek(0)
+            return f"the program exited (code {proc.returncode}) before it could be captured", logf.read()
+        if seen_at is not None:
+            wid = _pick_window(before, _x_windows(disp)) or wid    # re-pick: the main window may come later
+        elif xvfb is None:
+            logf.seek(0)
+            return f"no window appeared within {limit:g}s", logf.read()
+        target = wid if wid else "root"     # on a private Xvfb display the whole screen is the app
+        r = subprocess.run(["import", "-display", disp, "-window", target, out], capture_output=True,
+                           text=True, timeout=20)
+        logf.seek(0)
+        log = logf.read()
+        if r.returncode:
+            return f"capture failed: {r.stderr.strip()[:200]}", log
+        where = f"virtual display {disp}" if xvfb else f"display {disp}"
+        return f"window of `{cmd[:60]}` on {where} after {wait:g}s", log
+    finally:
+        _kill_tree(proc)
+        _kill_tree(xvfb)
+        logf.close()
+
+
+OPT_ARGS = {"debug": ["breakpoints", "commands"], "screenshot": ["wait", "size"]}     # optional args that still get alias mapping
 
 
 def normalize_args(name, args):
@@ -769,7 +993,7 @@ class ToolBox:
                 gate = self.gate.check(name, args, self.workdir)
                 if gate:
                     return gate
-                return self.mcp.call_flat(name, args, self.workdir)
+                return self.mcp.call_flat(name, args, self.workdir, on_image=self._mcp_image)
             gate = self.gate.check(name, args, self.workdir)
             if gate:
                 return gate
@@ -932,17 +1156,22 @@ class ToolBox:
         return out
 
     def _read_image(self, path, real):
+        with open(real, "rb") as f:
+            return self.attach_image(f.read(), path)
+
+    def attach_image(self, data, label):
+        """Queue raw image bytes (or a base64 str) for the next request. Returns the note for the model."""
         if self.vision is False and self.s.on("vision_check"):
-            return (f"[image not attached: {path}]: the current model has no vision support. Tell the user you "
+            return (f"[image not attached: {label}]: the current model has no vision support. Tell the user you "
                     f"can't see images; don't guess what it shows.")
-        size = os.path.getsize(real)
+        b64 = data if isinstance(data, str) else base64.b64encode(data).decode("ascii")
+        size = len(b64) * 3 // 4
         if size > IMG_MAX:
-            return f"[image too large: {path} ({size // 1048576} MB, limit 20 MB)]"
+            return f"[image too large: {label} ({size // 1048576} MB, limit 20 MB)]"
         if len(self.pending_images) >= IMG_PER_TURN:
             return f"[image queue full ({IMG_PER_TURN}); analyse the attached images before reading more]"
-        with open(real, "rb") as f:
-            self.pending_images.append(base64.b64encode(f.read()).decode("ascii"))
-        return (f"[image attached: {path} ({size // 1024} KB)]: it is loaded with this turn; "
+        self.pending_images.append(b64)
+        return (f"[image attached: {label} ({max(1, size // 1024)} KB)]: it is loaded with this turn; "
                 f"describe, read text from, or analyse it directly.")
 
     def t_edit_file(self, a):
@@ -1101,6 +1330,43 @@ class ToolBox:
             return _run_proc(argv, cwd, timeout, shell=False, env=dict(os.environ, **extra), merge=True)
         return debugger.run(a, self.workdir, self.s.bash_timeout, self.s.python, runner)
 
+    def t_screenshot(self, a):
+        target = str(a["target"]).strip()
+        if not target:
+            return "[screenshot error: empty target]"
+        if self.vision is False and self.s.on("vision_check"):
+            return ("[screenshot not taken]: the current model has no vision support, so it couldn't see the "
+                    "picture. Check the program's output with run_bash instead.")
+        try:
+            wait = min(max(float(a.get("wait") or SHOT_WAIT), 0.2), SHOT_WAIT_MAX)
+        except (TypeError, ValueError):
+            wait = SHOT_WAIT
+        m = re.fullmatch(r"\s*(\d{2,4})\s*[x×,]\s*(\d{2,4})\s*", str(a.get("size") or ""))
+        w, h = (int(m.group(1)), int(m.group(2))) if m else SHOT_SIZE
+        w, h = min(max(w, 64), 3840), min(max(h, 64), 2160)
+        kind, what = classify_shot_target(target, self.workdir)
+        if kind == "image":
+            return self._read_image(target, what)
+        if kind == "url" and self.s.offline and not re.match(r"(https?://(localhost|127\.|\[::1\])|file:)", what):
+            return "[screenshot refused: offline mode; only localhost and local files can be captured]"
+        out_dir = os.path.join(self.workdir, ".finch", "screenshots")
+        os.makedirs(out_dir, exist_ok=True)
+        out = os.path.join(out_dir, time.strftime("shot_%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}.png")
+        if kind == "url":
+            note, log = shoot_url(what, out, w, h, wait)
+        else:
+            self._scripted(what)
+            note, log = shoot_command(what, self.workdir, out, w, h, wait, self.s.bash_timeout)
+        if not os.path.exists(out) or os.path.getsize(out) == 0:
+            return f"[screenshot failed: {note}]" + (f"\n{log[-1500:]}" if log else "")
+        rel = os.path.relpath(out, self.workdir)
+        small = shrink_for_model(out)
+        res = self._read_image(rel + (" (downscaled)" if small != out else ""), small)
+        res += f"\n[screenshot saved: {rel} · {note}]"
+        if log.strip():
+            res += f"\n[program output, last lines]\n{log[-1200:]}"
+        return res
+
     # ---- plan / meta ----
     def t_todo(self, a):
         act = a.get("action", "list")
@@ -1142,6 +1408,8 @@ class ToolBox:
 
     def tool_usable(self, name):
         if name == "spawn_agent" and self.spawner is None:
+            return False
+        if name == "screenshot" and self.vision is False and self.s.on("vision_check"):
             return False
         return self.s.tool_on(name) and not (self.s.offline and name in ONLINE_TOOLS)
 
@@ -1217,7 +1485,12 @@ class ToolBox:
             return "[mcp_call: no MCP servers configured (~/.finch/mcp.json)]"
         if not self.s.tool_on(f"{a['server']}.{a['tool']}"):
             return off_msg(f"MCP server {a['server']}")
-        return self.mcp.call(str(a["server"]), str(a["tool"]), a.get("args") or {}, self.workdir)
+        return self.mcp.call(str(a["server"]), str(a["tool"]), a.get("args") or {}, self.workdir,
+                             on_image=self._mcp_image)
+
+    def _mcp_image(self, b64, mime, label):
+        """Image content an MCP tool returned: attach it like read_file does."""
+        return self.attach_image(b64, f"image from {label}" + (f" ({mime})" if mime else ""))
 
     def t_spawn_agent(self, a):
         task = str(a["task"])
@@ -1262,8 +1535,10 @@ def missing_files_in_text(text, workdir, ignore=()):
     missing = []
     for tok in sorted(toks):
         raw_tok = toks[tok]
-        if os.path.isfile(os.path.join(workdir, tok)):
-            continue
+        if os.path.isfile(os.path.join(workdir, tok)) or os.path.isfile(os.path.join(workdir, raw_tok)):
+            continue    # raw_tok too: strip("./") turns ".finch/screenshots/x.png" into "finch/…"
+        if os.path.isfile(os.path.join(workdir, ".finch", "screenshots", os.path.basename(tok))):
+            continue    # a screenshot the tool saved, cited by name
         if os.path.isabs(raw_tok):
             real, inside = safe_path(workdir, raw_tok)
             if inside and os.path.isfile(real):

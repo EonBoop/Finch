@@ -81,6 +81,7 @@ CATEGORY_TOOLS = {
     "agent": ["spawn_agent"],
     "diagram": ["run_python"],
     "debug": ["run_bash", "debug"],
+    "visual": ["run_bash", "screenshot"],
 }
 CAT_KEYWORDS = {
     "code": ("code", "program", "script", "run", "bash", "python", "compile", "function", "module", "fix",
@@ -96,6 +97,9 @@ CAT_KEYWORDS = {
     "mcp": ("mcp", "external tool", "plugin", "database"),
     "agent": ("subagent", "sub-agent", "sub agent", "delegate", "spawn"),
     "diagram": ("diagram", "mermaid", "uml"),
+    "visual": ("screenshot", "gui", "window", "game", "pygame", "tkinter", "qt ", "render", "looks like", "look like",
+               "visual", "layout", "canvas", "web page", "webpage", "website", "html", "css", "svg", "plot", "chart",
+               "animation", "sprite", "interface", "dashboard", "how it looks", "see it"),
     "debug": ("debug", "gdb", "lldb", "pdb", "segfault", "segmentation fault", "crash", "core dump",
               "breakpoint", "backtrace", "stack trace", "traceback", "c++", "cpp", ".cc", "valgrind"),
 }
